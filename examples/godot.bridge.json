@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "name": "godot-gamedev-bridge",
+  "description": "Safe Godot headless CLI bridge for validating scenes and exporting release builds behind a two-step confirmation gate.",
+  "category": "gamedev",
+  "workspaceRoot": ".",
+  "tools": [
+    {
+      "name": "godot_check_project",
+      "description": "Runs Godot headless editor import/check on the workspace project.",
+      "params": {
+        "projectDir": {
+          "type": "path",
+          "description": "Relative path to the Godot project directory.",
+          "required": true,
+          "mustStayInside": true,
+          "default": "."
+        }
+      },
+      "action": {
+        "kind": "command",
+        "executable": "godot",
+        "args": ["--headless", "--path", "{{projectDir}}", "--quit"],
+        "timeoutMs": 60000
+      }
+    },
+    {
+      "name": "godot_export_release",
+      "description": "Exports a Godot preset build (confirmation required).",
+      "requireConfirm": true,
+      "params": {
+        "projectDir": { "type": "path", "required": true, "mustStayInside": true },
+        "preset": {
+          "type": "string",
+          "required": true,
+          "pattern": "^[A-Za-z0-9 ._-]{1,64}$",
+          "description": "Export preset name defined in export_presets.cfg."
+        },
+        "outputPath": { "type": "path", "required": true, "mustStayInside": true }
+      },
+      "action": {
+        "kind": "command",
+        "executable": "godot",
+        "args": ["--headless", "--path", "{{projectDir}}", "--export-release", "{{preset}}", "{{outputPath}}"],
+        "timeoutMs": 300000
+      }
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "name": "blender-studio-bridge",
+  "description": "Safe headless Blender CLI bridge for inspecting, validating, and converting 3D assets with zero shell injection and workspace confinement.",
+  "category": "3d",
+  "workspaceRoot": ".",
+  "tools": [
+    {
+      "name": "blender_run_script",
+      "description": "Runs a trusted Python script inside Blender in background mode on a workspace .blend file.",
+      "params": {
+        "blendFile": {
+          "type": "path",
+          "description": "Relative path to the .blend file inside the workspace.",
+          "required": true,
+          "mustStayInside": true
+        },
+        "scriptFile": {
+          "type": "path",
+          "description": "Relative path to the bpy Python script inside the workspace.",
+          "required": true,
+          "mustStayInside": true
+        }
+      },
+      "action": {
+        "kind": "command",
+        "executable": "blender",
+        "args": ["--background", "{{blendFile}}", "--python", "{{scriptFile}}"],
+        "timeoutMs": 120000
+      },
+      "maxPerMinute": 12
+    },
+    {
+      "name": "blender_version",
+      "description": "Checks the installed Blender version available on PATH.",
+      "params": {},
+      "action": {
+        "kind": "command",
+        "executable": "blender",
+        "args": ["--version"],
+        "timeoutMs": 10000
+      }
+    }
+  ]
+}

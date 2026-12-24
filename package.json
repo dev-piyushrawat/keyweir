@@ -1,0 +1,57 @@
+{
+  "name": "keyweir",
+  "version": "0.1.0",
+  "description": "Zero-trust local API key vault, scoped HTTP proxy, MCP config sync, and plugin bridge for AI agents. Zero Docker. Zero runtime dependencies.",
+  "type": "module",
+  "bin": {
+    "keyweir": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "assets",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "dev": "tsc -p tsconfig.json --watch",
+    "scan:self": "npm run build && node dist/cli.js scan . --fail-on-leak"
+  },
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "api-key",
+    "secrets",
+    "vault",
+    "proxy",
+    "security",
+    "claude-code",
+    "cursor",
+    "gemini-cli",
+    "gamedev",
+    "blender",
+    "automation",
+    "zero-trust"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YOUR_USERNAME/keyweir.git"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

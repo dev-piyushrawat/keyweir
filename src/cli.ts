@@ -1,0 +1,544 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import {
+  DEFAULT_PROXY_PORT,
+  DEFAULT_UI_PORT,
+  KEYWEIR_VERSION,
+  getKeyweirHome,
+} from "./paths.js";
+import { KeyweirVault, resolvePassphrase, vaultExists } from "./vault/store.js";
+import { AuditLogger } from "./vault/audit.js";
+import { runScan, runScanInternal } from "./scanner/scanner.js";
+import { KeyweirProxyServer } from "./proxy/server.js";
+import { KeyweirUiServer } from "./ui/server.js";
+import { runWithVault } from "./runner/exec.js";
+import { KeyweirMcpServer } from "./mcp/server.js";
+import {
+  bridgeFromOpenApi,
+  getBridgeTemplate,
+  validateBridgeManifest,
+  type BridgeTemplateName,
+} from "./bridge/manifest.js";
+import { BridgeRunner, loadBridgeManifest } from "./bridge/runner.js";
+import { detectClients, syncClientConfig } from "./sync/clients.js";
+import { atomicWriteFile } from "./vault/crypto.js";
+
+type ParsedArgs = {
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+  passthrough: string[];
+};
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const dashDash = argv.indexOf("--");
+  const head = dashDash === -1 ? argv : argv.slice(0, dashDash);
+  const passthrough = dashDash === -1 ? [] : argv.slice(dashDash + 1);
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < head.length; i++) {
+    const arg = head[i]!;
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq !== -1) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = head[i + 1];
+        if (next && !next.startsWith("-")) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (arg === "-h") {
+      flags.help = true;
+    } else if (arg === "-v") {
+      flags.version = true;
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags, passthrough };
+}
+
+function promptLine(question: string, hidden = false): Promise<string> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+      terminal: process.stdin.isTTY,
+    });
+    if (hidden && process.stdin.isTTY) {
+      const origWrite = (rl as unknown as { _writeToOutput: (s: string) => void })._writeToOutput;
+      (rl as unknown as { _writeToOutput: (s: string) => void })._writeToOutput = (s: string) => {
+        if (s.includes(question)) origWrite.call(rl, s);
+      };
+    }
+    rl.question(question, (ans) => {
+      if (hidden && process.stdin.isTTY) process.stderr.write("\n");
+      rl.close();
+      resolve(ans.trim());
+    });
+  });
+}
+
+async function openVaultInteractive(): Promise<KeyweirVault> {
+  const home = getKeyweirHome();
+  if (!vaultExists(home)) {
+    throw new Error("No Keyweir vault found. Run `keyweir init` first.");
+  }
+  let pass = resolvePassphrase(undefined, home);
+  if (!pass) {
+    if (!process.stdin.isTTY) {
+      throw new Error("Set KEYWEIR_MASTER_KEY or initialize with `--trust-device`.");
+    }
+    pass = await promptLine("Keyweir master passphrase: ", true);
+  }
+  return KeyweirVault.open({ home, passphrase: pass });
+}
+
+function printHelp(): void {
+  console.log(`
+  ██╗  ██╗███████╗██╗   ██╗██╗    ██╗███████╗██╗██████╗
+  ██║ ██╔╝██╔════╝╚██╗ ██╔╝██║    ██║██╔════╝██║██╔══██╗
+  █████╔╝ █████╗   ╚████╔╝ ██║ █╗ ██║█████╗  ██║██████╔╝
+  ██╔═██╗ ██╔══╝    ╚██╔╝  ██║███╗██║██╔══╝  ██║██╔══██╗
+  ██║  ██╗███████╗   ██║   ╚███╔███╔╝███████╗██║██║  ██║
+  ╚═╝  ╚═╝╚══════╝   ╚═╝    ╚══╝╚══╝ ╚══════╝╚═╝╚═╝  ╚═╝
+  Zero-trust local API key vault, scoped proxy, MCP sync & plugin bridge  (v${KEYWEIR_VERSION})
+
+USAGE
+  keyweir init [--trust-device] [--force]         Initialize encrypted AES-256-GCM vault
+  keyweir set <handle> [--value <k>] [--hosts a,b] [--provider <p>]
+  keyweir list                                     List masked vault handles (never values)
+  keyweir rm <handle>                              Delete a secret handle
+
+  keyweir scan [dir] [--ai-configs] [--json] [--fail-on-leak] [--migrate]
+                                                   Scan workspace & AI configs for leaked keys
+
+  keyweir grant create <name> --secrets a,b [--hosts h1,h2] [--rpm 60] [--budget 5] [--ttl 24h]
+  keyweir grant list                               List scoped agent grants
+  keyweir grant revoke <id-or-name>                Revoke a grant instantly
+
+  keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]
+                                                   Run any tool with scrubbed in-memory keys
+  keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start zero-leak loopback HTTP proxy
+  keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
+  keyweir mcp [--grant <name>] [--bridge file]     Start stdio MCP server for AI agents
+
+  keyweir sync [--client <id>] [--migrate] [--dry-run]
+                                                   Wire Keyweir into Claude/Cursor/Gemini/VS Code
+  keyweir bridge init --template <name> [--out keyweir.bridge.json]
+                                                   Templates: blender-headless, godot-cli, rest-api, script-runner
+  keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file]
+  keyweir bridge validate <manifest.json>          Validate a bridge manifest
+
+  keyweir halt [--reason <text>]                   Emergency global kill switch ON
+  keyweir resume                                   Emergency global kill switch OFF
+  keyweir audit verify                             Verify HMAC-chained audit log integrity
+`);
+}
+
+function parseTtlSeconds(raw: string | boolean | undefined): number | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const m = raw.trim().match(/^(\d+)(s|m|h|d)?$/i);
+  if (!m) throw new Error(`Invalid TTL "${raw}". Examples: 30m, 24h, 7d.`);
+  const n = Number(m[1]);
+  const unit = (m[2] ?? "s").toLowerCase();
+  const mult = unit === "d" ? 86400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+  return n * mult;
+}
+
+async function main(): Promise<void> {
+  const { positionals, flags, passthrough } = parseArgs(process.argv.slice(2));
+  const cmd = positionals[0];
+
+  if (flags.version) {
+    console.log(KEYWEIR_VERSION);
+    return;
+  }
+  if (!cmd || flags.help || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  const home = getKeyweirHome();
+  const audit = new AuditLogger(home);
+
+  switch (cmd) {
+    case "init": {
+      let pass = process.env.KEYWEIR_MASTER_KEY?.trim() ?? "";
+      if (!pass) {
+        if (!process.stdin.isTTY) {
+          throw new Error("Provide KEYWEIR_MASTER_KEY env var in non-interactive shells.");
+        }
+        pass = await promptLine("Choose master passphrase: ", true);
+        const confirm = await promptLine("Confirm master passphrase: ", true);
+        if (pass !== confirm) throw new Error("Passphrases did not match.");
+      }
+      const trustDevice = Boolean(flags["trust-device"]);
+      const vault = KeyweirVault.init({
+        home,
+        passphrase: pass,
+        force: Boolean(flags.force),
+        trustDevice,
+      });
+      audit.log({ kind: "vault_op", detail: "Initialized encrypted vault" });
+      console.log(`Initialized encrypted Keyweir vault at ${vault.vaultPath}`);
+      if (trustDevice) {
+        console.log("Local device unlock key saved with restricted user permissions (--trust-device).");
+      }
+      return;
+    }
+
+    case "set": {
+      const handle = positionals[1];
+      if (!handle) throw new Error("Usage: keyweir set <handle> [--value <secret>]");
+      const vault = await openVaultInteractive();
+      const val =
+        typeof flags.value === "string"
+          ? flags.value
+          : await promptLine(`Value for kwref://${handle}: `, true);
+      const allowedHosts =
+        typeof flags.hosts === "string"
+          ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const masked = vault.setSecret({
+        name: handle,
+        value: val,
+        provider: typeof flags.provider === "string" ? flags.provider : undefined,
+        allowedHosts,
+        note: typeof flags.note === "string" ? flags.note : undefined,
+      });
+      audit.log({ kind: "vault_op", secretName: masked.name, detail: `Set kwref://${masked.name}` });
+      console.log(
+        `Sealed kwref://${masked.name} (${masked.provider}, fingerprint ${masked.fingerprint}, hosts: ${masked.allowedHosts.join(", ") || "none"})`
+      );
+      return;
+    }
+
+    case "list": {
+      const vault = await openVaultInteractive();
+      const secrets = vault.listSecrets();
+      if (flags.json) {
+        console.log(JSON.stringify(secrets, null, 2));
+        return;
+      }
+      if (secrets.length === 0) {
+        console.log("Vault is empty. Add a key with `keyweir set openai`.");
+        return;
+      }
+      for (const s of secrets) {
+        console.log(
+          `kwref://${s.name.padEnd(18)}  ${s.provider.padEnd(12)}  ${s.fingerprint}  hosts=[${s.allowedHosts.join(", ")}]`
+        );
+      }
+      return;
+    }
+
+    case "rm": {
+      const handle = positionals[1];
+      if (!handle) throw new Error("Usage: keyweir rm <handle>");
+      const vault = await openVaultInteractive();
+      const ok = vault.deleteSecret(handle);
+      if (!ok) throw new Error(`Secret handle "${handle}" not found.`);
+      audit.log({ kind: "vault_op", secretName: handle, detail: `Removed kwref://${handle}` });
+      console.log(`Removed kwref://${handle}`);
+      return;
+    }
+
+    case "scan": {
+      const targetDir = positionals[1] ?? process.cwd();
+      const includeAiConfigs = Boolean(flags["ai-configs"] || flags.all);
+      const { report, internalHits } = runScanInternal({ targetDir, includeAiConfigs });
+      audit.log({ kind: "scan", detail: `${targetDir} (${report.findings.length} findings)` });
+
+      if (flags.migrate) {
+        const vault = await openVaultInteractive();
+        let migrated = 0;
+        for (const hit of internalHits) {
+          if (hit.ruleId === "private-key-pem") continue;
+          vault.setSecret({
+            name: hit.suggestedHandle,
+            value: hit.rawValue,
+            provider: hit.provider,
+            note: `Imported from ${hit.file}:${hit.line}`,
+          });
+          migrated++;
+        }
+        console.log(`Imported ${migrated} discovered key(s) into encrypted vault (original files untouched; use \`keyweir sync --migrate\` to rewrite AI client configs).`);
+      }
+
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          `Scanned ${report.filesScanned} workspace file(s) and ${report.aiConfigsScanned} AI config file(s).`
+        );
+        if (report.findings.length === 0) {
+          console.log("CLEAN: zero exposed secrets detected.");
+        } else {
+          for (const f of report.findings) {
+            console.log(
+              `[${f.severity.toUpperCase().padEnd(8)}] ${f.provider.padEnd(12)} ${f.maskedMatch}  ${f.file}:${f.line} (entropy ${f.entropy})`
+            );
+          }
+          console.log(
+            `\nSummary: critical=${report.summary.critical} high=${report.summary.high} medium=${report.summary.medium} low=${report.summary.low}`
+          );
+        }
+      }
+      if (flags["fail-on-leak"] && report.findings.length > 0) {
+        process.exitCode = 2;
+      }
+      return;
+    }
+
+    case "grant": {
+      const sub = positionals[1];
+      const vault = await openVaultInteractive();
+      if (sub === "create") {
+        const name = positionals[2];
+        if (!name || typeof flags.secrets !== "string") {
+          throw new Error("Usage: keyweir grant create <name> --secrets openai,github [--hosts ...] [--rpm 60] [--budget 5] [--ttl 24h]");
+        }
+        const { grant, rawToken } = vault.createGrant({
+          name,
+          allowedSecrets: flags.secrets.split(",").map((s) => s.trim()).filter(Boolean),
+          allowedHosts:
+            typeof flags.hosts === "string"
+              ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
+              : undefined,
+          maxRequestsPerMinute: flags.rpm ? Number(flags.rpm) : 60,
+          maxRequestsTotal: flags["max-requests"] ? Number(flags["max-requests"]) : 0,
+          maxBudgetUsd: flags.budget ? Number(flags.budget) : 0,
+          ttlSeconds: parseTtlSeconds(flags.ttl),
+        });
+        audit.log({ kind: "grant_op", grantId: grant.id, grantName: grant.name, detail: "Created grant" });
+        console.log(`Created grant "${grant.name}" (${grant.id})`);
+        console.log(`Token (shown ONCE — store safely for your agent):\n${rawToken}`);
+        return;
+      }
+      if (sub === "list") {
+        const grants = vault.listGrants();
+        if (flags.json) return console.log(JSON.stringify(grants, null, 2));
+        if (grants.length === 0) return console.log("No grants created yet.");
+        for (const g of grants) {
+          console.log(
+            `${g.revoked ? "[REVOKED]" : "[ACTIVE] "} ${g.name.padEnd(18)} ${g.tokenHint}  secrets=[${g.allowedSecrets.join(",")}]  req=${g.requestsUsed}  spend=$${g.spendUsd.toFixed(4)}`
+          );
+        }
+        return;
+      }
+      if (sub === "revoke") {
+        const target = positionals[2];
+        if (!target) throw new Error("Usage: keyweir grant revoke <id-or-name>");
+        if (!vault.revokeGrant(target)) throw new Error(`Grant "${target}" not found.`);
+        audit.log({ kind: "grant_op", detail: `Revoked grant ${target}` });
+        console.log(`Revoked grant "${target}".`);
+        return;
+      }
+      throw new Error("Usage: keyweir grant <create|list|revoke>");
+    }
+
+    case "run": {
+      if (passthrough.length === 0) {
+        throw new Error("Usage: keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]");
+      }
+      const vault = await openVaultInteractive();
+      const envBindings: Record<string, string> = {};
+      if (typeof flags.env === "string") {
+        for (const pair of flags.env.split(",")) {
+          const [k, v] = pair.split("=");
+          if (k && v) envBindings[k.trim()] = v.trim();
+        }
+      }
+      const res = await runWithVault({
+        vault,
+        audit,
+        command: passthrough[0]!,
+        args: passthrough.slice(1),
+        envBindings,
+        grantNameOrId: typeof flags.grant === "string" ? flags.grant : undefined,
+        stdout: process.stdout,
+        stderr: process.stderr,
+      });
+      process.exitCode = res.exitCode;
+      return;
+    }
+
+    case "proxy": {
+      const vault = await openVaultInteractive();
+      const port = flags.port ? Number(flags.port) : DEFAULT_PROXY_PORT;
+      const proxy = new KeyweirProxyServer({ vault, audit, port });
+      const info = await proxy.start();
+      console.log(`Keyweir zero-leak proxy listening on ${info.url}`);
+      console.log(`Drop-in example: OPENAI_BASE_URL=${info.url}/v1/proxy/openai/v1`);
+      console.log("Press Ctrl+C to stop.");
+      await new Promise(() => {});
+      return;
+    }
+
+    case "ui":
+    case "serve": {
+      const vault = await openVaultInteractive();
+      const proxyPort = flags["proxy-port"] ? Number(flags["proxy-port"]) : DEFAULT_PROXY_PORT;
+      const uiPort = flags.port ? Number(flags.port) : DEFAULT_UI_PORT;
+      const proxy = new KeyweirProxyServer({ vault, audit, port: proxyPort });
+      const proxyInfo = await proxy.start();
+      const ui = new KeyweirUiServer({
+        vault,
+        audit,
+        port: uiPort,
+        proxyUrl: proxyInfo.url,
+      });
+      const uiInfo = await ui.start();
+      console.log(`Keyweir proxy     : ${proxyInfo.url}`);
+      console.log(`Keyweir dashboard : ${uiInfo.url}`);
+      console.log("Press Ctrl+C to stop.");
+      await new Promise(() => {});
+      return;
+    }
+
+    case "mcp": {
+      const vault = await openVaultInteractive();
+      const bridges: BridgeRunner[] = [];
+      if (typeof flags.bridge === "string") {
+        const { manifest, manifestDir } = loadBridgeManifest(flags.bridge);
+        bridges.push(new BridgeRunner(manifest, manifestDir));
+      }
+      const mcp = new KeyweirMcpServer({
+        vault,
+        audit,
+        grantNameOrId: typeof flags.grant === "string" ? flags.grant : undefined,
+        bridges,
+      });
+      mcp.serveStdio();
+      return;
+    }
+
+    case "sync": {
+      const dryRun = Boolean(flags["dry-run"]);
+      const migrate = Boolean(flags.migrate);
+      const vault = migrate && !dryRun ? await openVaultInteractive() : undefined;
+      const clients = detectClients();
+      const targetFilter = typeof flags.client === "string" ? flags.client.toLowerCase() : null;
+      const targets = clients.filter((c) =>
+        targetFilter ? c.id === targetFilter : c.exists
+      );
+      if (targets.length === 0) {
+        console.log("No matching AI client config files detected. Pass --client <claude-desktop|claude-code|cursor|gemini-cli|windsurf|vscode>.");
+        return;
+      }
+      for (const c of targets) {
+        const res = syncClientConfig({
+          clientLabel: c.label,
+          configPath: c.configPath,
+          serverKey: c.serverKey,
+          vault,
+          migratePlaintext: migrate,
+          dryRun,
+          grantName: typeof flags.grant === "string" ? flags.grant : undefined,
+          bridgePath: typeof flags.bridge === "string" ? flags.bridge : undefined,
+          keyweirHome: home,
+        });
+        console.log(
+          `${dryRun ? "[DRY-RUN] " : ""}${res.client}: registered keyweir MCP (${res.migratedSecrets.length} secret(s) migrated)${res.backupPath ? ` [backup: ${res.backupPath}]` : ""}`
+        );
+      }
+      if (!dryRun) {
+        audit.log({ kind: "sync", detail: `Synced ${targets.length} AI client(s)` });
+      }
+      return;
+    }
+
+    case "bridge": {
+      const sub = positionals[1];
+      if (sub === "init") {
+        const tpl = (typeof flags.template === "string"
+          ? flags.template
+          : "blender-headless") as BridgeTemplateName;
+        const manifest = getBridgeTemplate(tpl);
+        const outPath = path.resolve(
+          typeof flags.out === "string" ? flags.out : "keyweir.bridge.json"
+        );
+        atomicWriteFile(outPath, JSON.stringify(manifest, null, 2));
+        console.log(`Created ${tpl} bridge manifest at ${outPath}`);
+        return;
+      }
+      if (sub === "from-openapi") {
+        const specFile = positionals[2];
+        const secretHandle = typeof flags.secret === "string" ? flags.secret : "";
+        if (!specFile || !secretHandle) {
+          throw new Error("Usage: keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file]");
+        }
+        const raw = JSON.parse(fs.readFileSync(path.resolve(specFile), "utf8")) as Record<string, unknown>;
+        const manifest = bridgeFromOpenApi(raw, {
+          secretHandle,
+          baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : undefined,
+        });
+        const outPath = path.resolve(
+          typeof flags.out === "string" ? flags.out : "keyweir.bridge.json"
+        );
+        atomicWriteFile(outPath, JSON.stringify(manifest, null, 2));
+        console.log(`Converted OpenAPI spec into ${manifest.tools.length} MCP bridge tool(s) at ${outPath}`);
+        return;
+      }
+      if (sub === "validate") {
+        const file = positionals[2] ?? "keyweir.bridge.json";
+        const { manifest } = loadBridgeManifest(file);
+        console.log(`VALID: "${manifest.name}" (${manifest.tools.length} tool(s))`);
+        return;
+      }
+      throw new Error("Usage: keyweir bridge <init|from-openapi|validate>");
+    }
+
+    case "halt": {
+      const vault = await openVaultInteractive();
+      const reason = typeof flags.reason === "string" ? flags.reason : "Manual CLI halt";
+      vault.setKillSwitch(true, reason);
+      audit.log({ kind: "kill_switch", detail: `Emergency halt: ${reason}` });
+      console.log(`EMERGENCY HALT ACTIVE: ${reason}`);
+      return;
+    }
+
+    case "resume": {
+      const vault = await openVaultInteractive();
+      vault.setKillSwitch(false);
+      audit.log({ kind: "kill_switch", detail: "Traffic resumed" });
+      console.log("Keyweir traffic resumed.");
+      return;
+    }
+
+    case "audit": {
+      const sub = positionals[1];
+      if (sub === "verify") {
+        const res = audit.verify();
+        if (res.valid) {
+          console.log(`INTACT: HMAC audit chain verified across ${res.count} event(s).`);
+        } else {
+          console.error(`TAMPERED at line ${res.brokenAtLine}: ${res.reason}`);
+          process.exitCode = 1;
+        }
+        return;
+      }
+      const events = audit.readRecent(30);
+      for (const e of events) {
+        console.log(`${e.timestamp}  ${e.kind.padEnd(14)}  ${e.grantName ?? "-"}  ${e.host ?? e.detail ?? ""}`);
+      }
+      return;
+    }
+
+    default:
+      throw new Error(`Unknown command "${cmd}". Run \`keyweir --help\`.`);
+  }
+}
+
+main().catch((err) => {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});

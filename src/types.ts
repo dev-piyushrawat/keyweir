@@ -1,0 +1,153 @@
+export type SecretEntry = {
+  /** Logical handle name, e.g. "openai", "github_token", "meshy" */
+  name: string;
+  /** Plaintext secret value (only present in decrypted in-memory VaultData) */
+  value: string;
+  /** Optional provider hint, e.g. "openai", "anthropic", "gemini", "github", "custom" */
+  provider: string;
+  /** Optional allowed upstream hostnames (strictly enforced by proxy if non-empty) */
+  allowedHosts: string[];
+  /** Default auth injection style for this secret */
+  inject: AuthInjection;
+  /** Optional note describing what this key is for */
+  note?: string;
+  /** Optional custom pricing per 1M input/output tokens (USD) */
+  pricing?: TokenPricing;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type AuthInjection =
+  | { kind: "bearer" }
+  | { kind: "header"; header: string; prefix?: string }
+  | { kind: "query"; param: string }
+  | { kind: "basic"; username: string };
+
+export type TokenPricing = {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+};
+
+export type AgentGrant = {
+  id: string;
+  name: string;
+  /** SHA-256 hex digest of the bearer token `kw_ag_...` */
+  tokenHash: string;
+  /** Masked prefix for UI identification, e.g. "kw_ag_9f3a…" */
+  tokenHint: string;
+  /** Secret handle names this grant may use (never "*") unless explicitly allowed */
+  allowedSecrets: string[];
+  /** Host allowlist patterns, e.g. ["api.openai.com", "*.anthropic.com"] */
+  allowedHosts: string[];
+  /** Allowed HTTP methods, e.g. ["GET", "POST"] */
+  allowedMethods: string[];
+  /** Requests per 60-second sliding window (0 = unlimited) */
+  maxRequestsPerMinute: number;
+  /** Total request ceiling for this grant (0 = unlimited) */
+  maxRequestsTotal: number;
+  /** Total estimated USD budget ceiling (0 = unlimited) */
+  maxBudgetUsd: number;
+  /** ISO-8601 expiry timestamp, or null for no expiry */
+  expiresAt: string | null;
+  revoked: boolean;
+  /** Cumulative counters persisted across restarts */
+  requestsUsed: number;
+  spendUsd: number;
+  /** Optional list of bridge tool names allowed via MCP */
+  allowedBridgeTools?: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+};
+
+export type VaultSettings = {
+  killSwitch: boolean;
+  killSwitchReason?: string;
+  killSwitchAt?: string;
+  defaultProxyPort: number;
+  defaultUiPort: number;
+};
+
+export type VaultData = {
+  vaultId: string;
+  secrets: Record<string, SecretEntry>;
+  grants: Record<string, AgentGrant>;
+  settings: VaultSettings;
+};
+
+export type EncryptedVaultEnvelope = {
+  format: "keyweir-vault";
+  version: 1;
+  vaultId: string;
+  kdf: {
+    algorithm: "scrypt";
+    salt: string;
+    N: number;
+    r: number;
+    p: number;
+    keyLen: number;
+  };
+  cipher: {
+    algorithm: "aes-256-gcm";
+    iv: string;
+    tag: string;
+  };
+  ciphertext: string;
+  updatedAt: string;
+};
+
+export type MaskedSecret = Omit<SecretEntry, "value"> & {
+  fingerprint: string;
+  length: number;
+};
+
+export type AuditEvent = {
+  id: string;
+  timestamp: string;
+  kind:
+    | "proxy_request"
+    | "proxy_blocked"
+    | "exec_run"
+    | "exec_blocked"
+    | "mcp_call"
+    | "mcp_blocked"
+    | "vault_op"
+    | "grant_op"
+    | "kill_switch"
+    | "scan"
+    | "sync"
+    | "bridge_call";
+  grantId?: string;
+  grantName?: string;
+  secretName?: string;
+  method?: string;
+  host?: string;
+  path?: string;
+  statusCode?: number;
+  latencyMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  estimatedCostUsd?: number;
+  redactionCount?: number;
+  blockedReason?: string;
+  detail?: string;
+  prevHash: string;
+  hash: string;
+};
+
+export type LeakSeverity = "critical" | "high" | "medium" | "low";
+
+export type LeakFinding = {
+  id: string;
+  file: string;
+  line: number;
+  column: number;
+  provider: string;
+  ruleId: string;
+  severity: LeakSeverity;
+  variableName?: string;
+  maskedMatch: string;
+  fingerprint: string;
+  entropy: number;
+  source: "workspace" | "ai-config";
+  suggestedHandle: string;
+};

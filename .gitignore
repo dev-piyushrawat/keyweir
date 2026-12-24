@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+.keyweir/
+coverage/
+*.enc.json
+.DS_Store
+Thumbs.db

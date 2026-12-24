@@ -1,0 +1,33 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "3D Asset Generation API",
+    "description": "Sample OpenAPI spec demonstrating `keyweir bridge from-openapi` conversion."
+  },
+  "servers": [{ "url": "https://api.meshy.ai" }],
+  "paths": {
+    "/v2/text-to-3d": {
+      "post": {
+        "operationId": "createTextTo3d",
+        "summary": "Start a text-to-3D generation task",
+        "requestBody": { "required": true, "content": { "application/json": {} } }
+      }
+    },
+    "/v2/text-to-3d/{taskId}": {
+      "get": {
+        "operationId": "getTextTo3dTask",
+        "summary": "Fetch status and GLB download URL for a task",
+        "parameters": [
+          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ]
+      },
+      "delete": {
+        "operationId": "deleteTextTo3dTask",
+        "summary": "Delete a generation task (confirmation required)",
+        "parameters": [
+          { "name": "taskId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ]
+      }
+    }
+  }
+}
