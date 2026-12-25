@@ -40,57 +40,65 @@ Every AI developer now juggles **Claude Code, Cursor, Gemini CLI, Codex, Windsur
 ## Architecture
 
 ```mermaid
-flowchart LR
-  Agent["AI Agent\n(Claude Code / Cursor / Gemini / Script)"] -->|"kw_ag_... scoped token\n(never sees real key)"| Gate["Keyweir Local Gate\n(127.0.0.1)"]
-  Gate --> Policy["Policy Engine\n• Host allowlist\n• Rate limit & USD cap\n• Kill switch\n• SSRF guard"]
-  Vault[("Encrypted Vault\nAES-256-GCM + scrypt")] -.->|"In-memory inject\n(outbound only)"| Gate
-  Policy --> Upstream["Upstream APIs\nOpenAI / Anthropic / Gemini\nGitHub / Meshy / Tripo / Custom"]
-  Upstream --> Scrub["Streaming Scrubber\n(raw + URL + Base64 + SSE chunks)"]
-  Scrub -->|"[REDACTED:keyweir:...]"| Agent
-  Gate --> Audit[("HMAC-Chained\nAudit Log")]
-  Gate --> Bridge["Sandboxed MCP Bridge\nBlender • Godot • REST • Scripts"]
+flowchart TD
+  Agent["AI agent<br/>Claude Code · Cursor · Gemini · scripts"] -->|"Scoped kw_ag token"| Gate["Local Keyweir gate<br/>127.0.0.1"]
+  Vault[("Encrypted vault<br/>AES-256-GCM + scrypt")] -.->|"In-memory injection"| Gate
+  Gate --> Policy["Policy engine<br/>Host allowlist · rate limits · spend cap · kill switch · SSRF guard"]
+  Policy --> Upstream["Approved upstream APIs<br/>OpenAI · Anthropic · Gemini · custom"]
+  Upstream --> Scrub["Streaming secret scrubber<br/>Raw · URL · Base64 · SSE"]
+  Scrub -->|"Redacted response"| Agent
+  Gate --> Audit[("HMAC-chained audit log")]
+  Gate --> Bridge["Sandboxed MCP bridge<br/>Blender · Godot · REST · scripts"]
 ```
 
 ---
 
 ## Why Keyweir
 
-| Capability | Plain `.env` / `mcp.json` | Enterprise Docker Gateways | **Keyweir** |
+| Capability | Plain `.env` / MCP files | Docker gateways | **Keyweir** |
 |---|:---:|:---:|:---:|
-| Encrypted local vault (AES-256-GCM + scrypt) | ❌ | ⚠️ External DB | ✅ Single local file |
-| Zero Docker / zero cloud / zero runtime deps | ✅ | ❌ Heavy stack | ✅ **0 runtime deps** |
-| Scoped agent tokens (`kw_ag_...`) + TTL | ❌ | ✅ | ✅ Built-in |
-| Hard rate limits, USD budget cap & kill switch | ❌ | ✅ | ✅ Built-in |
-| Split-chunk SSE / stdout secret scrubbing | ❌ | ⚠️ Partial | ✅ Rolling-buffer scrubber |
-| SSRF guard (blocks RFC1918, `169.254.169.254`, non-HTTPS) | ❌ | ⚠️ Manual | ✅ On by default |
-| One-command leak scanner + AI editor MCP sync | ❌ | ❌ | ✅ `scan` + `sync --migrate` |
-| OpenAPI / Blender / Godot / Script → MCP bridge | ❌ | ❌ | ✅ Built-in templates |
-| Local web dashboard (offline, session-token gated) | ❌ | ✅ | ✅ `keyweir ui` |
+| Encrypted local vault | ❌ | ⚠️ External DB | ✅ Local file |
+| No Docker / cloud / runtime deps | ✅ | ❌ Heavy stack | ✅ Zero deps |
+| Scoped agent tokens + TTL | ❌ | ✅ | ✅ Built-in |
+| Rate limits, spend caps, kill switch | ❌ | ✅ | ✅ Built-in |
+| Streaming secret scrubbing | ❌ | ⚠️ Partial | ✅ Rolling buffer |
+| SSRF protection | ❌ | ⚠️ Manual | ✅ Default on |
+| Leak scanner + MCP config sync | ❌ | ❌ | ✅ Built-in |
+| OpenAPI / Blender / Godot bridges | ❌ | ❌ | ✅ Templates |
+| Local web dashboard | ❌ | ✅ | ✅ Built-in |
+
+*GitHub may horizontally scroll this four-column comparison table on narrow mobile screens.*
 
 ---
 
-## 30-Second Quickstart
+## 30-Second Quickstart from Source
 
-Requires Node.js `>= 20.11.0`.
+Requires Node.js `>= 20.11.0`. **Keyweir is not yet published on npm**, so `npx keyweir` is not available. Build it locally first:
 
 ```bash
-# 1. Scan your project & AI editor configs for leaked plaintext keys (read-only!)
-npx keyweir scan . --ai-configs
+git clone https://github.com/dev-piyushrawat/keyweir.git
+cd keyweir
+npm install
+npm run build
 
-# 2. Initialize your encrypted local vault
-npx keyweir init
+# Scan this project and supported AI editor configs (read-only)
+node dist/cli.js scan . --ai-configs
 
-# 3. Seal real API keys into the vault
-npx keyweir set openai
-npx keyweir set github
-npx keyweir set meshy
+# Initialize the encrypted local vault
+node dist/cli.js init
 
-# 4. Mint a least-privilege scoped grant for an agent
-npx keyweir grant create claude-code --secrets openai,github --rpm 60 --budget 5 --ttl 24h
+# Add secrets (prompts securely in an interactive terminal)
+node dist/cli.js set openai
+node dist/cli.js set github
 
-# 5. Launch the local zero-leak proxy + live dark-mode web dashboard
-npx keyweir ui
+# Create a scoped agent grant
+node dist/cli.js grant create claude-code --secrets openai,github --rpm 60 --budget 5 --ttl 24h
+
+# Start the local dashboard and proxy
+node dist/cli.js ui
 ```
+
+Optional: run `npm link` from the cloned repository to expose the local `keyweir` command on your PATH. This is a local development install, not an npm registry publication.
 
 Point any unmodified SDK at Keyweir — **no code changes needed**:
 
@@ -99,10 +107,10 @@ OPENAI_BASE_URL=http://127.0.0.1:4747/v1/proxy/openai/v1
 OPENAI_API_KEY=kw_ag_YOUR_SCOPED_GRANT
 ```
 
-Or run any local tool / script / game build with keys injected strictly in RAM and stdout/stderr scrubbed live:
+Or run a local tool / script / game build with keys injected in RAM and stdout/stderr scrubbed live:
 
 ```bash
-npx keyweir run --grant claude-code --env MESHY_API_KEY=meshy -- node my-asset-script.mjs
+node dist/cli.js run --grant claude-code --env MESHY_API_KEY=meshy -- node my-asset-script.mjs
 ```
 
 ---
@@ -113,10 +121,10 @@ Automatically detects **Claude Desktop, Claude Code, Cursor, Gemini CLI, Windsur
 
 ```bash
 # Preview first (no writes)
-npx keyweir sync --migrate --dry-run
+node dist/cli.js sync --migrate --dry-run
 
 # Apply with automatic timestamped backups
-npx keyweir sync --migrate
+node dist/cli.js sync --migrate
 ```
 
 ---
@@ -127,15 +135,15 @@ Turn any local CLI, game engine, 3D pipeline, or REST API into a **schema-valida
 
 ```bash
 # Starter templates: blender-headless, godot-cli, rest-api, script-runner
-npx keyweir bridge init --template blender-headless --out blender.bridge.json
-npx keyweir bridge init --template godot-cli --out godot.bridge.json
-npx keyweir bridge init --template rest-api --out meshy.bridge.json
+node dist/cli.js bridge init --template blender-headless --out blender.bridge.json
+node dist/cli.js bridge init --template godot-cli --out godot.bridge.json
+node dist/cli.js bridge init --template rest-api --out meshy.bridge.json
 
-# Or convert any OpenAPI 3.x spec straight into a vault-backed MCP bridge!
-npx keyweir bridge from-openapi examples/sample-openapi.json --secret meshy --out api.bridge.json
+# Convert an OpenAPI 3.x spec into an MCP bridge
+node dist/cli.js bridge from-openapi examples/sample-openapi.json --secret meshy --out api.bridge.json
 
-# Serve it to Claude Code / Cursor / Gemini CLI as a scoped MCP server
-npx keyweir mcp --grant asset-bot --bridge blender.bridge.json
+# Serve a bridge as a scoped MCP server
+node dist/cli.js mcp --grant asset-bot --bridge blender.bridge.json
 ```
 
 Bridge guardrails:
@@ -144,7 +152,16 @@ Bridge guardrails:
 - Destructive tools support `requireConfirm: true` (two-step dry-run + single-use CSPRNG confirm token printed out-of-band to stderr by default).
 - HTTP actions use vault secret handles, strict host allowlists, SSRF blocking, and response scrubbing.
 
-See ready-to-use manifests in [`examples/`](examples/).
+See ready-to-use manifests in [`examples/`](examples/), including the [Blender bridge manifest](examples/blender.bridge.json). It defines `blender_run_script` with workspace-confined `.blend` and Python script paths, literal `argv` arguments, a 120-second timeout, and a 12-calls-per-minute limit.
+
+Example self-scan output (captured from `npm run scan:self`):
+
+```text
+Scanned 60 workspace file(s) and 0 AI config file(s).
+CLEAN: zero exposed secrets detected.
+```
+
+This is an example result for that scan, not a guarantee that every workspace will be clean.
 
 ---
 
@@ -173,7 +190,7 @@ When running `keyweir mcp`, agents receive:
 | `keyweir run [--grant g] [--env VAR=handle] -- <cmd> [args...]` | Inject secrets in RAM & scrub stdout/stderr |
 | `keyweir proxy [--port 4747]` | Start loopback zero-leak HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
-| `keyweir mcp [--grant g] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
+| `keyweir mcp [--grant g] [--unscoped] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
 | `keyweir sync [--client id] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
 | `keyweir bridge init / from-openapi / validate` | Generate & validate plugin/game/3D/API MCP manifests |
 | `keyweir halt [--reason text]` / `resume` | Global emergency kill switch |
@@ -198,20 +215,29 @@ See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible
 ```bash
 git clone https://github.com/dev-piyushrawat/keyweir.git
 cd keyweir
-npm install       # installs only 2 devDeps: typescript & @types/node
-npm test          # builds & runs the full node:test suite
-npm run scan:self # dogfoods Keyweir's own leak scanner against this repo
+npm install       # installs the development dependencies
+npm run build     # compile the CLI to dist/
+npm test          # build & run the node:test suite
+npm run scan:self # scan this repository for exposed secrets
 ```
+
+Until the npm package is published, use `node dist/cli.js <command>` or optionally run `npm link` from this checkout.
 
 ---
 
-## Roadmap
+## v0.1.0 Scope & Roadmap
 
-- [x] Optional OS keychain adapters (macOS Keychain, Windows DPAPI, Linux Secret Service)
-- [ ] Local OpenAI-compatible multi-provider fallback & automatic failover routing
-- [ ] Interactive `keyweir bridge play` tool tester inside the web dashboard
-- [ ] Pre-commit git hook installer (`keyweir hook install`)
-- [ ] Packaged single-file standalone binaries (Node SEA)
+### Included in v0.1.0
+
+- OS-backed device-key storage adapters are implemented: Windows DPAPI, macOS Keychain (`/usr/bin/security`), and Linux Secret Service (`secret-tool`). Windows DPAPI has been verified locally; macOS and Linux execution still require testing on those operating systems.
+
+### Planned (not included in v0.1.0)
+
+- npm registry publication (the package is not currently published; `npx keyweir` will become available only after publication).
+- OpenAI-compatible multi-provider fallback and automatic failover routing.
+- Interactive `keyweir bridge play` tester in the web dashboard.
+- Pre-commit Git hook installer (`keyweir hook install`).
+- Packaged single-file standalone binaries using Node SEA.
 
 ---
 
