@@ -16,6 +16,7 @@
     "dist",
     "!dist/**/*.test.*",
     "!dist/**/*.map",
+    "scripts/run-tests.mjs",
     "assets",
     "examples",
     "README.md",
@@ -26,7 +27,7 @@
     "build:test": "tsc -p tsconfig.json",
     "prepack": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build:test && node --test \"dist/**/*.test.js\"",
+    "test": "npm run build:test && node scripts/run-tests.mjs",
     "dev": "tsc -p tsconfig.json --watch",
     "scan:self": "npm run build && node dist/cli.js scan . --fail-on-leak"
   },
