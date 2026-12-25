@@ -21,7 +21,7 @@ describe("Stage 1: Vault Crypto & Storage", () => {
       const vault = KeyweirVault.init({
         home: dir,
         passphrase: "correct-horse-battery-staple",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       vault.setSecret({
         name: "openai",
@@ -73,8 +73,8 @@ describe("Stage 1: Vault Crypto & Storage", () => {
     try {
       const vault = KeyweirVault.init({
         home: dir,
-        passphrase: "pw",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        passphrase: "test-master-pass-123",
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       vault.setSecret({ name: "github", value: "ghp_ExampleSyntheticTokenValue0000000000000000" });
       const { grant, rawToken } = vault.createGrant({
@@ -95,10 +95,10 @@ describe("Stage 1: Vault Crypto & Storage", () => {
           grants: { [grant.id]: grant },
           settings: vault.getSettings(),
         },
-        "pw2",
-        { N: 1024, r: 8, p: 1, keyLen: 32 }
+        "test-master-pass-234",
+        { N: 16384, r: 8, p: 1, keyLen: 32 }
       );
-      const dec = decryptVault(env, "pw2");
+      const dec = decryptVault(env, "test-master-pass-234");
       assert.equal(dec.grants[grant.id]?.name, "ci-agent");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

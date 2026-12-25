@@ -1,11 +1,14 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
 import { timingSafeEqualStr } from "../vault/crypto.js";
 import { DEFAULT_UI_PORT } from "../paths.js";
-import { runScan } from "../scanner/scanner.js";
+import { isPathInsideRoots, runScan } from "../scanner/scanner.js";
 import { detectClients, syncClientConfig } from "../sync/clients.js";
+import { checkLocalHostHeader } from "../security/netguard.js";
 import { getBridgeTemplate, type BridgeTemplateName } from "../bridge/manifest.js";
 import { renderDashboardHtml } from "./dashboard.js";
 
@@ -16,16 +19,31 @@ export type UiServerOptions = {
   host?: string;
   proxyUrl?: string;
   sessionToken?: string;
+  /** Session token lifetime in milliseconds (default 12h — M-5). */
+  sessionTtlMs?: number;
+  /** Directories allowed for POST /api/scan (defaults to `[process.cwd()]` — M-5). */
+  allowedScanRoots?: string[];
 };
 
-function isLocalOrigin(origin: string | undefined): boolean {
+const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function isAllowedHostHeader(hostHeader: string | undefined, activePort: number, boundHost: string): boolean {
+  return checkLocalHostHeader(hostHeader, activePort, boundHost) === "ok";
+}
+
+function isAllowedOrigin(origin: string | undefined, activePort: number, boundHost: string): boolean {
   if (!origin) return true; // non-browser CLI/curl calls omit Origin
+  let u: URL;
   try {
-    const u = new URL(origin);
-    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+    u = new URL(origin);
   } catch {
     return false;
   }
+  if (u.protocol !== "http:") return false;
+  const h = u.hostname.toLowerCase();
+  const p = u.port || "80";
+  const allowedHosts = new Set([...LOCAL_HOSTNAMES, boundHost.toLowerCase()]);
+  return allowedHosts.has(h) && p === String(activePort);
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -68,16 +86,28 @@ function readJsonBody(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promis
 
 export class KeyweirUiServer {
   private readonly opts: UiServerOptions;
-  private readonly sessionToken: string;
+  private sessionToken: string;
+  private sessionExpiresAt: number;
+  private readonly sessionTtlMs: number;
+  private readonly allowedScanRoots: string[];
   private server: http.Server | null = null;
   private activePort = 0;
 
   constructor(opts: UiServerOptions) {
     this.opts = opts;
+    this.sessionTtlMs = opts.sessionTtlMs ?? 12 * 60 * 60 * 1000;
     this.sessionToken = opts.sessionToken ?? crypto.randomBytes(24).toString("base64url");
+    this.sessionExpiresAt = Date.now() + this.sessionTtlMs;
+    this.allowedScanRoots = opts.allowedScanRoots ?? [process.cwd()];
   }
 
   getSessionToken(): string {
+    return this.sessionToken;
+  }
+
+  rotateSessionToken(): string {
+    this.sessionToken = crypto.randomBytes(24).toString("base64url");
+    this.sessionExpiresAt = Date.now() + this.sessionTtlMs;
     return this.sessionToken;
   }
 
@@ -98,6 +128,10 @@ export class KeyweirUiServer {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+    // Explicit Slowloris / stalled-connection timeouts (L-4).
+    server.headersTimeout = 15_000;
+    server.requestTimeout = 120_000;
+    server.keepAliveTimeout = 5_000;
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -126,12 +160,25 @@ export class KeyweirUiServer {
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const urlObj = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    const boundHost = this.opts.host ?? "127.0.0.1";
+    // Reject DNS-rebinding Host headers and malformed request targets safely (M-5, M-11).
+    if (!isAllowedHostHeader(req.headers.host, this.activePort, boundHost)) {
+      sendJson(res, 403, { error: "Forbidden Host header." });
+      return;
+    }
+    let urlObj: URL;
+    try {
+      urlObj = new URL(req.url ?? "/", `http://${req.headers.host}`);
+    } catch {
+      sendJson(res, 400, { error: "Malformed request URL." });
+      return;
+    }
     const method = (req.method ?? "GET").toUpperCase();
 
-    // Serve dashboard HTML at root (never contains session token or secret values).
+    // Serve dashboard HTML with fresh per-response nonce CSP (zero 'unsafe-inline' — L-2).
     if (method === "GET" && (urlObj.pathname === "/" || urlObj.pathname === "/index.html")) {
-      const html = renderDashboardHtml();
+      const nonce = crypto.randomBytes(16).toString("base64");
+      const html = renderDashboardHtml(nonce);
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": Buffer.byteLength(html),
@@ -140,7 +187,7 @@ export class KeyweirUiServer {
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",
         "content-security-policy":
-          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none';",
+          `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self';`,
       });
       res.end(html);
       return;
@@ -151,13 +198,17 @@ export class KeyweirUiServer {
       return;
     }
 
-    // Defend against CSRF / cross-origin attacks against localhost dashboard.
-    if (!isLocalOrigin(req.headers.origin)) {
+    // Strict port-pinned Origin check defends against CSRF from other localhost apps (M-5).
+    if (!isAllowedOrigin(req.headers.origin, this.activePort, boundHost)) {
       sendJson(res, 403, { error: "Cross-origin requests to Keyweir UI are forbidden." });
       return;
     }
 
-    // Require ephemeral session token on every API endpoint.
+    // Require unexpired ephemeral session token on every API endpoint (M-5).
+    if (Date.now() >= this.sessionExpiresAt) {
+      sendJson(res, 401, { error: "Session token has expired. Restart or refresh `keyweir ui`." });
+      return;
+    }
     const supplied = req.headers["x-keyweir-session"];
     if (typeof supplied !== "string" || !timingSafeEqualStr(supplied, this.sessionToken)) {
       sendJson(res, 401, { error: "Invalid or missing session token." });
@@ -165,14 +216,22 @@ export class KeyweirUiServer {
     }
 
     try {
+      if (method === "POST" && urlObj.pathname === "/api/logout") {
+        this.rotateSessionToken();
+        sendJson(res, 200, { loggedOut: true });
+        return;
+      }
+
       if (method === "GET" && urlObj.pathname === "/api/overview") {
+        // Strip grant tokenHash so credential digests never leave the server (M-5).
+        const safeGrants = this.opts.vault.listGrants().map(({ tokenHash: _omit, ...rest }) => rest);
         sendJson(res, 200, {
           secrets: this.opts.vault.listSecrets(),
-          grants: this.opts.vault.listGrants(),
+          grants: safeGrants,
           events: this.opts.audit.readRecent(120),
           auditStatus: this.opts.audit.verify(),
           settings: this.opts.vault.getSettings(),
-          clients: detectClients(),
+          clients: detectClients({ allowedRoots: this.allowedScanRoots }),
           proxyUrl: this.opts.proxyUrl ?? `http://127.0.0.1:${this.opts.vault.getSettings().defaultProxyPort}`,
         });
         return;
@@ -238,12 +297,10 @@ export class KeyweirUiServer {
           allowedHosts: Array.isArray(body.allowedHosts)
             ? body.allowedHosts.map(String)
             : undefined,
-          maxRequestsPerMinute:
-            typeof body.maxRequestsPerMinute === "number" ? body.maxRequestsPerMinute : undefined,
-          maxRequestsTotal:
-            typeof body.maxRequestsTotal === "number" ? body.maxRequestsTotal : undefined,
-          maxBudgetUsd: typeof body.maxBudgetUsd === "number" ? body.maxBudgetUsd : undefined,
-          ttlSeconds: typeof body.ttlSeconds === "number" ? body.ttlSeconds : null,
+          maxRequestsPerMinute: body.maxRequestsPerMinute as number | "unlimited" | undefined,
+          maxRequestsTotal: body.maxRequestsTotal as number | "unlimited" | undefined,
+          maxBudgetUsd: body.maxBudgetUsd as number | "unlimited" | undefined,
+          ttlSeconds: body.ttlSeconds as number | null | undefined,
         });
         this.opts.audit.log({
           kind: "grant_op",
@@ -251,7 +308,8 @@ export class KeyweirUiServer {
           grantName: grant.name,
           detail: `Minted grant (${grant.allowedSecrets.join(", ")})`,
         });
-        sendJson(res, 201, { grant, rawToken });
+        const { tokenHash: _omitHash, ...safeGrant } = grant;
+        sendJson(res, 201, { grant: safeGrant, rawToken });
         return;
       }
 
@@ -278,8 +336,14 @@ export class KeyweirUiServer {
       if (method === "POST" && urlObj.pathname === "/api/scan") {
         const body = await readJsonBody(req);
         const targetDir = typeof body.targetDir === "string" ? body.targetDir : ".";
+        if (!isPathInsideRoots(targetDir, this.allowedScanRoots)) {
+          sendJson(res, 403, {
+            error: `Scan path "${targetDir}" is outside allowed scan roots.`,
+          });
+          return;
+        }
         const includeAiConfigs = Boolean(body.includeAiConfigs);
-        const report = runScan({ targetDir, includeAiConfigs });
+        const report = runScan({ targetDir, includeAiConfigs, allowedRoots: this.allowedScanRoots });
         this.opts.audit.log({
           kind: "scan",
           detail: `${targetDir} (${report.findings.length} findings)`,
@@ -296,7 +360,7 @@ export class KeyweirUiServer {
       if (method === "POST" && urlObj.pathname === "/api/sync") {
         const body = await readJsonBody(req);
         const clientId = String(body.clientId ?? "");
-        const detected = detectClients().find((c) => c.id === clientId);
+        const detected = detectClients({ allowedRoots: this.allowedScanRoots }).find((c) => c.id === clientId);
         if (!detected) {
           sendJson(res, 404, { error: `Unknown client "${clientId}".` });
           return;

@@ -8,7 +8,8 @@ import {
   KEYWEIR_VERSION,
   getKeyweirHome,
 } from "./paths.js";
-import { KeyweirVault, resolvePassphrase, vaultExists } from "./vault/store.js";
+import { KeyweirVault, normalizeHandleName, resolvePassphrase, vaultExists } from "./vault/store.js";
+import { secretFingerprint } from "./vault/crypto.js";
 import { AuditLogger } from "./vault/audit.js";
 import { runScan, runScanInternal } from "./scanner/scanner.js";
 import { KeyweirProxyServer } from "./proxy/server.js";
@@ -113,7 +114,7 @@ function printHelp(): void {
 
 USAGE
   keyweir init [--trust-device] [--force]         Initialize encrypted AES-256-GCM vault
-  keyweir set <handle> [--value <k>] [--hosts a,b] [--provider <p>]
+  keyweir set <handle> [--value-stdin] [--hosts a,b] [--provider <p>]
   keyweir list                                     List masked vault handles (never values)
   keyweir rm <handle>                              Delete a secret handle
 
@@ -128,7 +129,7 @@ USAGE
                                                    Run any tool with scrubbed in-memory keys
   keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start zero-leak loopback HTTP proxy
   keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
-  keyweir mcp [--grant <name>] [--bridge file]     Start stdio MCP server for AI agents
+  keyweir mcp --grant <name> [--bridge file]      Start scoped stdio MCP server (--unscoped to opt out)
 
   keyweir sync [--client <id>] [--migrate] [--dry-run]
                                                    Wire Keyweir into Claude/Cursor/Gemini/VS Code
@@ -141,6 +142,21 @@ USAGE
   keyweir resume                                   Emergency global kill switch OFF
   keyweir audit verify                             Verify HMAC-chained audit log integrity
 `);
+}
+
+function parseLimitArg(raw: string | boolean | undefined, fallback: number | "unlimited"): number | "unlimited" {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid limit value "${String(raw)}". Provide a non-negative number or "unlimited".`);
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "unlimited") return "unlimited";
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid limit value "${raw}". Provide a finite non-negative number or "unlimited".`);
+  }
+  return n;
 }
 
 function parseTtlSeconds(raw: string | boolean | undefined): number | null {
@@ -197,12 +213,20 @@ async function main(): Promise<void> {
 
     case "set": {
       const handle = positionals[1];
-      if (!handle) throw new Error("Usage: keyweir set <handle> [--value <secret>]");
+      if (!handle) throw new Error("Usage: keyweir set <handle> [--value-stdin]");
       const vault = await openVaultInteractive();
-      const val =
-        typeof flags.value === "string"
-          ? flags.value
-          : await promptLine(`Value for kwref://${handle}: `, true);
+      let val: string;
+      if (flags["value-stdin"]) {
+        val = fs.readFileSync(0, "utf8").replace(/\r?\n$/, "");
+      } else if (typeof flags.value === "string") {
+        // Warn loudly when --value is used since CLI arguments leak into shell history/process table (M-7).
+        console.error(
+          "Warning: passing secrets via --value exposes them in shell history and process listings. Prefer interactive prompt or --value-stdin."
+        );
+        val = flags.value;
+      } else {
+        val = await promptLine(`Value for kwref://${handle}: `, true);
+      }
       const allowedHosts =
         typeof flags.hosts === "string"
           ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
@@ -260,17 +284,49 @@ async function main(): Promise<void> {
       if (flags.migrate) {
         const vault = await openVaultInteractive();
         let migrated = 0;
+        let skippedDuplicates = 0;
+        let renamedCollisions = 0;
+        const absTarget = path.resolve(targetDir);
+        const existingByName = new Map(
+          vault.listSecrets().map((s) => [s.name, s.fingerprint])
+        );
         for (const hit of internalHits) {
           if (hit.ruleId === "private-key-pem") continue;
+          if (!includeAiConfigs) {
+            const rel = path.relative(absTarget, path.resolve(hit.file));
+            if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+          }
+          const baseHandle = normalizeHandleName(hit.suggestedHandle);
+          const fp = secretFingerprint(hit.rawValue);
+          const existingFp = existingByName.get(baseHandle);
+          if (existingFp === fp) {
+            skippedDuplicates++;
+            continue;
+          }
+          let finalHandle = baseHandle;
+          if (existingFp !== undefined) {
+            finalHandle = normalizeHandleName(`${baseHandle.slice(0, 57)}_${fp.slice(0, 6)}`);
+            if (existingByName.get(finalHandle) === fp) {
+              skippedDuplicates++;
+              continue;
+            }
+            renamedCollisions++;
+          }
           vault.setSecret({
-            name: hit.suggestedHandle,
+            name: finalHandle,
             value: hit.rawValue,
             provider: hit.provider,
             note: `Imported from ${hit.file}:${hit.line}`,
           });
+          existingByName.set(finalHandle, fp);
           migrated++;
         }
-        console.log(`Imported ${migrated} discovered key(s) into encrypted vault (original files untouched; use \`keyweir sync --migrate\` to rewrite AI client configs).`);
+        console.log(
+          `Imported ${migrated} discovered key(s) into encrypted vault` +
+            (skippedDuplicates ? `, skipped ${skippedDuplicates} duplicate(s)` : "") +
+            (renamedCollisions ? `, renamed ${renamedCollisions} colliding handle(s)` : "") +
+            ` (original files untouched; use \`keyweir sync --migrate\` to rewrite AI client configs).`
+        );
       }
 
       if (flags.json) {
@@ -313,9 +369,9 @@ async function main(): Promise<void> {
             typeof flags.hosts === "string"
               ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
               : undefined,
-          maxRequestsPerMinute: flags.rpm ? Number(flags.rpm) : 60,
-          maxRequestsTotal: flags["max-requests"] ? Number(flags["max-requests"]) : 0,
-          maxBudgetUsd: flags.budget ? Number(flags.budget) : 0,
+          maxRequestsPerMinute: parseLimitArg(flags.rpm, 60),
+          maxRequestsTotal: parseLimitArg(flags["max-requests"], "unlimited"),
+          maxBudgetUsd: parseLimitArg(flags.budget, "unlimited"),
           ttlSeconds: parseTtlSeconds(flags.ttl),
         });
         audit.log({ kind: "grant_op", grantId: grant.id, grantName: grant.name, detail: "Created grant" });
@@ -350,6 +406,7 @@ async function main(): Promise<void> {
         throw new Error("Usage: keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]");
       }
       const vault = await openVaultInteractive();
+      audit.setSecretProvider(() => vault.getAllSecretsInternal());
       const envBindings: Record<string, string> = {};
       if (typeof flags.env === "string") {
         for (const pair of flags.env.split(",")) {
@@ -373,6 +430,7 @@ async function main(): Promise<void> {
 
     case "proxy": {
       const vault = await openVaultInteractive();
+      audit.setSecretProvider(() => vault.getAllSecretsInternal());
       const port = flags.port ? Number(flags.port) : DEFAULT_PROXY_PORT;
       const proxy = new KeyweirProxyServer({ vault, audit, port });
       const info = await proxy.start();
@@ -386,6 +444,7 @@ async function main(): Promise<void> {
     case "ui":
     case "serve": {
       const vault = await openVaultInteractive();
+      audit.setSecretProvider(() => vault.getAllSecretsInternal());
       const proxyPort = flags["proxy-port"] ? Number(flags["proxy-port"]) : DEFAULT_PROXY_PORT;
       const uiPort = flags.port ? Number(flags.port) : DEFAULT_UI_PORT;
       const proxy = new KeyweirProxyServer({ vault, audit, port: proxyPort });
@@ -406,6 +465,13 @@ async function main(): Promise<void> {
 
     case "mcp": {
       const vault = await openVaultInteractive();
+      audit.setSecretProvider(() => vault.getAllSecretsInternal());
+      const grantArg = typeof flags.grant === "string" ? flags.grant : undefined;
+      if (!grantArg && !flags.unscoped) {
+        throw new Error(
+          "Refusing to start unscoped MCP server (H-6). Pass `--grant <name>` for least-privilege access, or `--unscoped` to explicitly allow all vault handles."
+        );
+      }
       const bridges: BridgeRunner[] = [];
       if (typeof flags.bridge === "string") {
         const { manifest, manifestDir } = loadBridgeManifest(flags.bridge);
@@ -414,7 +480,7 @@ async function main(): Promise<void> {
       const mcp = new KeyweirMcpServer({
         vault,
         audit,
-        grantNameOrId: typeof flags.grant === "string" ? flags.grant : undefined,
+        grantNameOrId: grantArg,
         bridges,
       });
       mcp.serveStdio();
@@ -447,8 +513,11 @@ async function main(): Promise<void> {
           keyweirHome: home,
         });
         console.log(
-          `${dryRun ? "[DRY-RUN] " : ""}${res.client}: registered keyweir MCP (${res.migratedSecrets.length} secret(s) migrated)${res.backupPath ? ` [backup: ${res.backupPath}]` : ""}`
+          `${dryRun ? "[DRY-RUN] " : ""}${res.client}: registered keyweir MCP (${res.migratedSecrets.length} secret(s) migrated)${res.backupPath ? ` [backup${res.backupEncrypted ? " encrypted" : ""}: ${res.backupPath}]` : ""}`
         );
+        if (res.warning) {
+          console.error(`Warning: ${res.warning}`);
+        }
       }
       if (!dryRun) {
         audit.log({ kind: "sync", detail: `Synced ${targets.length} AI client(s)` });
@@ -521,7 +590,8 @@ async function main(): Promise<void> {
         if (res.valid) {
           console.log(`INTACT: HMAC audit chain verified across ${res.count} event(s).`);
         } else {
-          console.error(`TAMPERED at line ${res.brokenAtLine}: ${res.reason}`);
+          const where = res.brokenAtLine !== undefined ? ` at line ${res.brokenAtLine}` : "";
+          console.error(`TAMPERED${where}: ${res.reason}`);
           process.exitCode = 1;
         }
         return;

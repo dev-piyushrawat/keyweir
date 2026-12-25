@@ -17,8 +17,8 @@ describe("Stage 4: Secure Local Web Dashboard UI", () => {
     try {
       const vault = KeyweirVault.init({
         home: dir,
-        passphrase: "pw",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        passphrase: "test-master-pass-123",
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const secretVal = ["sk", "ant", "UI_SECRET_NEVER_LEAK_777888999000abcdef"].join("-");
       vault.setSecret({ name: "anthropic", value: secretVal });
@@ -37,8 +37,8 @@ describe("Stage 4: Secure Local Web Dashboard UI", () => {
         assert.equal(html.includes(secretVal), false);
         assert.equal(html.includes(token), false);
 
-        // 1b) Inline dashboard <script> parses cleanly with zero JS syntax errors
-        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        // 1b) Nonce-protected dashboard <script> parses cleanly with zero JS syntax errors
+        const scriptMatch = html.match(/<script(?:\s+nonce="[^"]+")?>([\s\S]*?)<\/script>/);
         assert.ok(scriptMatch && scriptMatch[1]);
         assert.doesNotThrow(() => new Function(scriptMatch[1]!));
 

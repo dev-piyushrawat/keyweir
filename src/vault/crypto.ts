@@ -11,12 +11,52 @@ export const DEFAULT_SCRYPT_PARAMS = {
   keyLen: 32,
 } as const;
 
+export const MIN_SCRYPT_N = 16384;
+export const MAX_SCRYPT_N = 1048576;
+export const MAX_SCRYPT_MEMORY_BYTES = 256 * 1024 * 1024;
+export const MIN_PASSPHRASE_LENGTH = 12;
+
 export type ScryptParams = {
   N: number;
   r: number;
   p: number;
   keyLen: number;
 };
+
+function isPowerOfTwo(n: number): boolean {
+  return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+}
+
+/**
+ * Validates scrypt KDF parameters to prevent downgrade attacks (e.g. N=2) and
+ * memory-exhaustion DoS attacks via attacker-crafted vault envelopes (M-1).
+ */
+export function validateScryptParams(params: ScryptParams): void {
+  if (!params || typeof params !== "object") {
+    throw new Error("Invalid scrypt KDF parameters.");
+  }
+  const { N, r, p, keyLen } = params;
+  if (!isPowerOfTwo(N) || N < MIN_SCRYPT_N || N > MAX_SCRYPT_N) {
+    throw new Error(
+      `Invalid scrypt cost parameter N=${String(N)}. Must be a power of 2 in [${MIN_SCRYPT_N}, ${MAX_SCRYPT_N}].`
+    );
+  }
+  if (!Number.isInteger(r) || r < 1 || r > 32) {
+    throw new Error(`Invalid scrypt block size r=${String(r)}. Must be an integer in [1, 32].`);
+  }
+  if (!Number.isInteger(p) || p < 1 || p > 8) {
+    throw new Error(`Invalid scrypt parallelization p=${String(p)}. Must be an integer in [1, 8].`);
+  }
+  if (!Number.isInteger(keyLen) || keyLen !== 32) {
+    throw new Error(`Invalid derived key length keyLen=${String(keyLen)}. Must be 32.`);
+  }
+  const requiredBytes = 128 * N * r;
+  if (!Number.isFinite(requiredBytes) || requiredBytes > MAX_SCRYPT_MEMORY_BYTES) {
+    throw new Error(
+      `scrypt memory requirement (${requiredBytes} bytes) exceeds maximum allowed limit (${MAX_SCRYPT_MEMORY_BYTES} bytes).`
+    );
+  }
+}
 
 /**
  * Overwrites a Buffer's contents with zeros to reduce secret lifetime in RAM.
@@ -67,8 +107,12 @@ export function deriveKey(
   salt: Buffer,
   params: ScryptParams = DEFAULT_SCRYPT_PARAMS
 ): Buffer {
-  // Compute scrypt memory requirement safely (128 * N * r, with generous headroom).
-  const maxmem = Math.max(64 * 1024 * 1024, 256 * params.N * params.r);
+  validateScryptParams(params);
+  // Bound scrypt maxmem safely within MAX_SCRYPT_MEMORY_BYTES (M-1).
+  const maxmem = Math.min(
+    MAX_SCRYPT_MEMORY_BYTES,
+    Math.max(64 * 1024 * 1024, 256 * params.N * params.r)
+  );
   return crypto.scryptSync(passphrase, salt, params.keyLen, {
     N: params.N,
     r: params.r,
@@ -145,6 +189,16 @@ export function decryptVault(
     throw new Error("Master passphrase is required to unlock the vault.");
   }
 
+  if (
+    typeof envelope.kdf.salt !== "string" ||
+    typeof envelope.cipher.iv !== "string" ||
+    typeof envelope.cipher.tag !== "string" ||
+    typeof envelope.ciphertext !== "string" ||
+    typeof envelope.vaultId !== "string"
+  ) {
+    throw new Error("Corrupted vault envelope field types.");
+  }
+
   const salt = Buffer.from(envelope.kdf.salt, "base64");
   const iv = Buffer.from(envelope.cipher.iv, "base64");
   const tag = Buffer.from(envelope.cipher.tag, "base64");
@@ -192,30 +246,93 @@ export function generateToken(prefix: string, bytes = 24): string {
   return `${prefix}${crypto.randomBytes(bytes).toString("base64url")}`;
 }
 
+let cachedWindowsSid: string | null | undefined;
+let permissionWarningEmitted = false;
+
+function getWindowsSystem32Tool(exeName: string): string {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+  return path.join(sysRoot, "System32", exeName);
+}
+
 /**
- * Best-effort restrictive file permissions (POSIX 0o600, Windows icacls current user).
+ * Resolves the current Windows user's unambiguous SID (`*S-1-...`) using the
+ * absolute path to `whoami.exe` so `icacls` never relies on bare `PATH` lookup
+ * or spoofable/domain-ambiguous `%USERNAME%` (M-6).
  */
-export function tightenPermissions(targetPath: string, isDirectory = false): void {
+export function resolveWindowsUserPrincipal(): string | null {
+  if (cachedWindowsSid !== undefined) return cachedWindowsSid;
+  try {
+    const whoamiPath = getWindowsSystem32Tool("whoami.exe");
+    const out = execFileSync(whoamiPath, ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 3000,
+      windowsHide: true,
+    }).trim();
+    // Format: "DOMAIN\User","S-1-5-21-..."
+    const m = out.match(/"(S-1-[0-9-]+)"/);
+    if (m?.[1]) {
+      cachedWindowsSid = `*${m[1]}`;
+      return cachedWindowsSid;
+    }
+  } catch {
+    // Fall back to qualified domain\username below.
+  }
+  const username = process.env.USERNAME || process.env.USER;
+  if (username) {
+    const domain = process.env.USERDOMAIN;
+    cachedWindowsSid = domain ? `${domain}\\${username}` : username;
+    return cachedWindowsSid;
+  }
+  cachedWindowsSid = null;
+  return null;
+}
+
+/**
+ * Restricts file/directory permissions (POSIX `0o600`/`0o700`; Windows absolute
+ * `System32\icacls.exe` granted strictly to current user SID — M-6).
+ * Returns `true` on success, `false` on failure (logging a warning unless strict throws).
+ */
+export function tightenPermissions(
+  targetPath: string,
+  isDirectory = false,
+  strict = false
+): boolean {
   try {
     if (process.platform === "win32") {
-      const username = process.env.USERNAME || process.env.USER;
-      if (username) {
-        const perm = isDirectory ? `${username}:(OI)(CI)F` : `${username}:F`;
-        execFileSync("icacls", [targetPath, "/inheritance:r", "/grant:r", perm], {
-          stdio: "ignore",
-          timeout: 3000,
-        });
+      const principal = resolveWindowsUserPrincipal();
+      if (!principal) {
+        throw new Error("Could not determine current Windows user SID for ACL hardening.");
       }
+      const icaclsPath = getWindowsSystem32Tool("icacls.exe");
+      const perm = isDirectory ? `${principal}:(OI)(CI)F` : `${principal}:F`;
+      execFileSync(icaclsPath, [targetPath, "/inheritance:r", "/grant:r", perm], {
+        stdio: "ignore",
+        timeout: 4000,
+        windowsHide: true,
+      });
     } else {
       fs.chmodSync(targetPath, isDirectory ? 0o700 : 0o600);
     }
-  } catch {
-    // Best effort: never crash if filesystem/ACL command does not support chmod/icacls.
+    return true;
+  } catch (err) {
+    if (strict) {
+      throw err;
+    }
+    if (!permissionWarningEmitted) {
+      permissionWarningEmitted = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `[keyweir] Warning: failed to tighten filesystem permissions on "${targetPath}": ${msg}\n`
+      );
+    }
+    return false;
   }
 }
 
 /**
- * Atomically writes a file with restrictive permissions via temp file + fsync + rename.
+ * Atomically writes a file with restrictive permissions via temp file created and
+ * ACL-tightened *before* writing secret bytes, followed by fsync + rename (M-6).
  */
 export function atomicWriteFile(filePath: string, content: string | Buffer): void {
   const dir = path.dirname(filePath);
@@ -226,12 +343,25 @@ export function atomicWriteFile(filePath: string, content: string | Buffer): voi
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   const fd = fs.openSync(tmpPath, "w", 0o600);
   try {
+    // Tighten ACL on the empty temp file BEFORE writing any sensitive bytes (M-6).
+    tightenPermissions(tmpPath, false);
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     fs.writeFileSync(fd, buf);
     fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
   }
+  fs.closeSync(fd);
   fs.renameSync(tmpPath, filePath);
   tightenPermissions(filePath, false);
 }

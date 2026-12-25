@@ -8,6 +8,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/dev-piyushrawat/keyweir/actions/workflows/ci.yml"><img src="https://github.com/dev-piyushrawat/keyweir/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/node-%3E%3D20.11.0-339933.svg" alt="Node.js >= 20.11.0" />
+  <img src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" alt="Zero runtime dependencies" />
+</p>
+
+<p align="center">
   <a href="#30-second-quickstart">Quickstart</a> •
   <a href="#why-keyweir">Why Keyweir</a> •
   <a href="#plugin--3dgame-mcp-bridge">Plugin &amp; 3D/Game Bridge</a> •
@@ -134,7 +141,7 @@ npx keyweir mcp --grant asset-bot --bridge blender.bridge.json
 Bridge guardrails:
 - Arguments are passed as literal `argv` arrays (`shell: false`) — shell metacharacters like `; rm -rf` stay harmless data.
 - `path` parameters are sandboxed inside `workspaceRoot` — `../../` traversal is rejected.
-- Destructive tools support `requireConfirm: true` (two-step dry-run + one-time HMAC confirm token).
+- Destructive tools support `requireConfirm: true` (two-step dry-run + single-use CSPRNG confirm token printed out-of-band to stderr by default).
 - HTTP actions use vault secret handles, strict host allowlists, SSRF blocking, and response scrubbing.
 
 See ready-to-use manifests in [`examples/`](examples/).
@@ -178,9 +185,9 @@ When running `keyweir mcp`, agents receive:
 
 - **Vault encryption**: AES-256-GCM with per-write CSPRNG 12-byte IV, `scrypt` KDF (N=32768, r=8, p=1), and AAD binding `(version, vaultId)`. Entire secret map (including names & notes) is encrypted.
 - **Grant tokens**: CSPRNG `kw_ag_...` tokens are shown once and persisted strictly as SHA-256 digests compared via `crypto.timingSafeEqual`.
-- **Anti-exfiltration & SSRF**: Outbound proxy enforces HTTPS-only, rejects loopback/RFC1918/link-local/cloud-metadata IPs (including IPv4-mapped IPv6), disables automatic redirects, strips client auth headers, and fails closed if no `allowedHosts` are set.
-- **Dashboard hardening**: Binds strictly to `127.0.0.1`, requires an ephemeral session token delivered via URL `#fragment`, rejects cross-origin browser requests, sends strict CSP + `X-Frame-Options: DENY`, and **never** returns plaintext secrets from any endpoint.
-- **Tamper-evident logs**: Every event is appended to `audit.jsonl` chained with HMAC-SHA256; run `keyweir audit verify` to detect deletion or edits.
+- **Anti-exfiltration & SSRF**: Outbound proxy enforces HTTPS-only, rejects loopback/RFC1918/link-local/cloud-metadata IPs (including IPv4-mapped IPv6), validates local `Host` headers, disables automatic redirects, pins resolved DNS IPs, strips client auth/forwarding headers, enforces safe `gzip`/`deflate`/`br` decompression and UTF-16LE/BE/charset/BOM validation across Proxy/MCP/Bridge, and fails closed if no `allowedHosts` are set.
+- **Dashboard hardening**: Binds strictly to `127.0.0.1`, requires an ephemeral session token delivered via URL `#fragment` (or session cookie), rejects cross-origin browser requests, sends a nonce-only CSP (no `unsafe-inline`) + `X-Frame-Options: DENY`, and **never** returns plaintext secrets from any endpoint.
+- **Tamper-evident logs**: Every event is appended to `audit.jsonl` chained with HMAC-SHA256 and tracked by `.audit.anchor` (with query-parameter secret scrubbing); run `keyweir audit verify` to detect edits, truncation, or anchor removal. (Note: a same-user attacker with full write access to `~/.keyweir` can remove both files across restarts unless events are forwarded externally.)
 
 See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible disclosure.
 
@@ -189,7 +196,7 @@ See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible
 ## Local Development
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/keyweir.git
+git clone https://github.com/dev-piyushrawat/keyweir.git
 cd keyweir
 npm install       # installs only 2 devDeps: typescript & @types/node
 npm test          # builds & runs the full node:test suite
@@ -200,7 +207,7 @@ npm run scan:self # dogfoods Keyweir's own leak scanner against this repo
 
 ## Roadmap
 
-- [ ] Optional OS keychain adapters (macOS Keychain, Windows DPAPI, Linux Secret Service)
+- [x] Optional OS keychain adapters (macOS Keychain, Windows DPAPI, Linux Secret Service)
 - [ ] Local OpenAI-compatible multi-provider fallback & automatic failover routing
 - [ ] Interactive `keyweir bridge play` tool tester inside the web dashboard
 - [ ] Pre-commit git hook installer (`keyweir hook install`)
@@ -210,6 +217,6 @@ npm run scan:self # dogfoods Keyweir's own leak scanner against this repo
 
 ## Contributing & License
 
-PRs, bridge templates (Unity, Unreal, FFmpeg, ComfyUI, etc.), and security audits are warmly welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+PRs, bridge templates (Unity, Unreal, FFmpeg, ComfyUI, etc.), and security audits are warmly welcome! See [CONTRIBUTING.md](CONTRIBUTING.md), open an issue on [GitHub Issues](https://github.com/dev-piyushrawat/keyweir/issues), or report security issues privately via [GitHub Security Advisories](https://github.com/dev-piyushrawat/keyweir/security/advisories/new).
 
-Licensed under [MIT](LICENSE). If Keyweir saves your API keys or your weekend, consider leaving a ⭐ on GitHub!
+Licensed under [MIT](LICENSE). If Keyweir saves your API keys or your weekend, consider leaving a ⭐ on [dev-piyushrawat/keyweir](https://github.com/dev-piyushrawat/keyweir)!

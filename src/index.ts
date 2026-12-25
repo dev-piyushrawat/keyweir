@@ -1,18 +1,119 @@
+// Explicit curated public API surface (N-L12): omits `runScanInternal` (raw leak hits)
+// and internal-only helpers from the root package barrel.
 export * from "./types.js";
-export * from "./paths.js";
-export * from "./vault/crypto.js";
-export * from "./vault/providers.js";
-export * from "./vault/store.js";
-export * from "./vault/audit.js";
-export * from "./security/scrub.js";
-export * from "./security/netguard.js";
-export * from "./scanner/scanner.js";
-export * from "./proxy/policy.js";
-export * from "./proxy/usage.js";
-export * from "./proxy/server.js";
-export * from "./runner/exec.js";
-export * from "./bridge/manifest.js";
-export * from "./bridge/runner.js";
-export * from "./mcp/server.js";
-export * from "./sync/clients.js";
-export * from "./ui/server.js";
+export {
+  KEYWEIR_VERSION,
+  HANDLE_PREFIX,
+  GRANT_TOKEN_PREFIX,
+  DEFAULT_PROXY_PORT,
+  DEFAULT_UI_PORT,
+  getKeyweirHome,
+  getVaultPath,
+  getAuditLogPath,
+  getBackupsDir,
+  getDeviceKeyPath,
+  getAuditKeyPath,
+  getBridgesDir,
+} from "./paths.js";
+export {
+  DEFAULT_SCRYPT_PARAMS,
+  MIN_SCRYPT_N,
+  MAX_SCRYPT_N,
+  MAX_SCRYPT_MEMORY_BYTES,
+  MIN_PASSPHRASE_LENGTH,
+  type ScryptParams,
+  validateScryptParams,
+  maskSecret,
+  secretFingerprint,
+  encryptVault,
+  decryptVault,
+  timingSafeEqualStr,
+  zeroBuffer,
+} from "./vault/crypto.js";
+export {
+  PROVIDERS,
+  inferProvider,
+  estimateRequestCostUsd,
+  type ProviderSpec,
+} from "./vault/providers.js";
+export {
+  KeyweirVault,
+  normalizeHandleName,
+  validateGrantRecord,
+  assertNonNegativeFiniteNumber,
+  isDeviceKeyPlaintext,
+  vaultExists,
+  toMaskedSecret,
+  type AddSecretOptions,
+  type CreateGrantOptions,
+  type GrantLimitInput,
+} from "./vault/store.js";
+export { AuditLogger, type AuditAnchor } from "./vault/audit.js";
+export {
+  SecretScrubber,
+  StreamingScrubber,
+  BinarySecretDetector,
+  type ScrubResult,
+} from "./security/scrub.js";
+export {
+  assertSafeUpstreamUrl,
+  isPrivateOrReservedIp,
+  isValidHostPattern,
+  assertValidHostPattern,
+  hostMatchesPattern,
+  isHostAllowed,
+  checkLocalHostHeader,
+  type AssertSafeUpstreamOptions,
+  type ValidatedUpstreamTarget,
+  type ResolvedDnsRecord,
+} from "./security/netguard.js";
+export {
+  runScan,
+  scanText,
+  isPathInsideRoots,
+  shannonEntropy,
+  type ScanOptions,
+  type ScanReport,
+} from "./scanner/scanner.js";
+export {
+  QuotaLedger,
+  QuotaReservations,
+  RateLimiter,
+  evaluateGrantPolicy,
+  computeConservativePreflightUsd,
+  computeFallbackCostUsd,
+  type PolicyDecision,
+  type AcquireQuotaResult,
+  type QuotaReservationHandle,
+} from "./proxy/policy.js";
+export {
+  StreamingUsageExtractor,
+  extractUsageFromObject,
+  extractUsageFromText,
+  type ExtractedUsage,
+} from "./proxy/usage.js";
+export { KeyweirProxyServer, type ProxyServerOptions } from "./proxy/server.js";
+export { runWithVault, buildSanitizedChildEnv, type ExecWithVaultOptions, type ExecWithVaultResult } from "./runner/exec.js";
+export {
+  validateBridgeManifest,
+  normalizeExecutableName,
+  bridgeFromOpenApi,
+  bridgeToolToMcpSchema,
+  getBridgeTemplate,
+  type BridgeManifest,
+  type BridgeToolSpec,
+  type BridgeTemplateName,
+  type ValidateManifestOptions,
+} from "./bridge/manifest.js";
+export { BridgeRunner, loadBridgeManifest, type BridgeExecutionResult } from "./bridge/runner.js";
+export { KeyweirMcpServer, type KeyweirMcpOptions } from "./mcp/server.js";
+export {
+  detectClients,
+  syncClientConfig,
+  resolveKeyweirCommand,
+  type ClientId,
+  type DetectedClient,
+  type SyncClientResult,
+  type DetectClientsOptions,
+} from "./sync/clients.js";
+export { KeyweirUiServer, type UiServerOptions } from "./ui/server.js";

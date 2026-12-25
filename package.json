@@ -14,15 +14,19 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.map",
     "assets",
     "examples",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
+    "build:test": "tsc -p tsconfig.json",
+    "prepack": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "test": "npm run build:test && node --test \"dist/**/*.test.js\"",
     "dev": "tsc -p tsconfig.json --watch",
     "scan:self": "npm run build && node dist/cli.js scan . --fail-on-leak"
   },
@@ -46,10 +50,18 @@
     "zero-trust"
   ],
   "license": "MIT",
+  "author": {
+    "name": "dev-piyushrawat",
+    "url": "https://github.com/dev-piyushrawat"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/YOUR_USERNAME/keyweir.git"
+    "url": "git+https://github.com/dev-piyushrawat/keyweir.git"
   },
+  "bugs": {
+    "url": "https://github.com/dev-piyushrawat/keyweir/issues"
+  },
+  "homepage": "https://github.com/dev-piyushrawat/keyweir#readme",
   "devDependencies": {
     "@types/node": "^22.10.0",
     "typescript": "^5.7.2"

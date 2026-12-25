@@ -24,8 +24,8 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
     try {
       const vault = KeyweirVault.init({
         home: dir,
-        passphrase: "pw",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        passphrase: "test-master-pass-123",
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const secretVal = ["sk", "proj", "BRIDGE_SECRET_VALUE_9876543210abcdef12"].join("-");
       vault.setSecret({ name: "openai", value: secretVal });
@@ -89,6 +89,7 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         args: { script: "echo_arg.js", note: hostileArg },
         vault,
         audit,
+        returnConfirmToken: true,
       });
       assert.equal(first.needsConfirmation, true);
       assert.ok(first.confirmToken);
@@ -152,8 +153,8 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
     try {
       const vault = KeyweirVault.init({
         home: dir,
-        passphrase: "pw",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        passphrase: "test-master-pass-123",
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const fakeKey = ["sk", "proj", "MCP_NEVER_EXPOSE_9876543210KlmNpQrSt"].join("-");
       vault.setSecret({ name: "openai", value: fakeKey });

@@ -41,12 +41,18 @@ export type AgentGrant = {
   allowedHosts: string[];
   /** Allowed HTTP methods, e.g. ["GET", "POST"] */
   allowedMethods: string[];
-  /** Requests per 60-second sliding window (0 = unlimited) */
+  /** Requests per 60-second sliding window (0 = deny all unless `unlimitedRpm` is true) */
   maxRequestsPerMinute: number;
-  /** Total request ceiling for this grant (0 = unlimited) */
+  /** Explicit flag indicating unlimited RPM (never inferred from 0/null/invalid input) */
+  unlimitedRpm?: boolean;
+  /** Total request ceiling for this grant (0 = deny all unless `unlimitedRequests` is true) */
   maxRequestsTotal: number;
-  /** Total estimated USD budget ceiling (0 = unlimited) */
+  /** Explicit flag indicating unlimited total requests */
+  unlimitedRequests?: boolean;
+  /** Total conservative estimated USD budget ceiling (0 = deny all unless `unlimitedBudget` is true) */
   maxBudgetUsd: number;
+  /** Explicit flag indicating unlimited estimated USD budget */
+  unlimitedBudget?: boolean;
   /** ISO-8601 expiry timestamp, or null for no expiry */
   expiresAt: string | null;
   revoked: boolean;
@@ -55,6 +61,10 @@ export type AgentGrant = {
   spendUsd: number;
   /** Optional list of bridge tool names allowed via MCP */
   allowedBridgeTools?: string[];
+  /** Bounded ring of recently committed QuotaLedger reservation IDs for idempotency (FA-M1). */
+  committedReservationIds?: string[];
+  /** Non-evictable IDs pinned strictly while an unresolved reservation still exists in quotas.json (FA-M1). */
+  pinnedReservationIds?: string[];
   createdAt: string;
   lastUsedAt: string | null;
 };
@@ -127,6 +137,8 @@ export type AuditEvent = {
   inputTokens?: number;
   outputTokens?: number;
   estimatedCostUsd?: number;
+  /** Distinguishes confirmed provider token usage from conservative estimates/fallbacks (FA-M3). */
+  costSource?: "confirmed" | "estimated" | "fallback";
   redactionCount?: number;
   blockedReason?: string;
   detail?: string;

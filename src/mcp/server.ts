@@ -1,12 +1,32 @@
+import fs from "node:fs";
 import readline from "node:readline";
 import path from "node:path";
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
-import { KEYWEIR_VERSION } from "../paths.js";
-import { runScan } from "../scanner/scanner.js";
-import { assertSafeUpstreamUrl, isHostAllowed } from "../security/netguard.js";
+import { GRANT_TOKEN_PREFIX, KEYWEIR_VERSION } from "../paths.js";
+import { isPathInsideRoots, runScan } from "../scanner/scanner.js";
+import {
+  assertSafeUpstreamUrl,
+  isHostAllowed,
+  type ResolvedDnsRecord,
+} from "../security/netguard.js";
+import { pinnedHttpRequest } from "../security/pinned-http.js";
+import { readAndInspectPinnedResponse } from "../security/http-response.js";
+import {
+  applyValidatedSecretInjection,
+  sanitizeOutboundHeaders,
+} from "../security/http-headers.js";
 import { SecretScrubber } from "../security/scrub.js";
-import { evaluateGrantPolicy, RateLimiter } from "../proxy/policy.js";
+import {
+  QuotaLedger,
+  RateLimiter,
+  computeConservativePreflightUsd,
+  computeFallbackCostUsd,
+  computePotentialBillingFallbackUsd,
+  evaluateGrantPolicy,
+  type QuotaReservationHandle,
+} from "../proxy/policy.js";
+import { estimateRequestCostUsd } from "../vault/providers.js";
 import { bridgeToolToMcpSchema } from "../bridge/manifest.js";
 import type { BridgeRunner } from "../bridge/runner.js";
 
@@ -22,9 +42,20 @@ export type KeyweirMcpOptions = {
   audit: AuditLogger;
   grantNameOrId?: string;
   bridges?: BridgeRunner[];
+  /** Explicit allowlist of directories `keyweir_scan_path` may inspect (defaults to `[process.cwd()]` — L-5). */
+  allowedScanRoots?: string[];
+  /** Streaming byte ceiling for `keyweir_http_request` responses (default 15 MB — L-5). */
+  maxResponseBytes?: number;
+  /** If true, reject requests whose conservative preflight reserve exceeds remaining budget (N-H2). */
+  strictBudget?: boolean;
   allowPrivateForTests?: boolean;
   allowHttpForTests?: boolean;
+  lookupForTests?: (hostname: string) => Promise<ResolvedDnsRecord[]>;
 };
+
+function isPathInsideScanRoots(targetPath: string, allowedRoots: string[]): boolean {
+  return isPathInsideRoots(targetPath, allowedRoots);
+}
 
 const CORE_TOOLS = [
   {
@@ -86,11 +117,18 @@ const CORE_TOOLS = [
 
 export class KeyweirMcpServer {
   private readonly opts: KeyweirMcpOptions;
-  private readonly rateLimiter = new RateLimiter();
+  private readonly rateLimiter: RateLimiter;
+  private readonly quotaLedger: QuotaLedger;
   private readonly bridgeToolMap = new Map<string, BridgeRunner>();
+  private readonly allowedScanRoots: string[];
+  private readonly maxResponseBytes: number;
 
   constructor(opts: KeyweirMcpOptions) {
     this.opts = opts;
+    this.rateLimiter = new RateLimiter(path.join(opts.vault.home, "ratelimit.json"));
+    this.quotaLedger = new QuotaLedger(path.join(opts.vault.home, "quotas.json"));
+    this.allowedScanRoots = opts.allowedScanRoots ?? [process.cwd()];
+    this.maxResponseBytes = opts.maxResponseBytes ?? 15 * 1024 * 1024;
     for (const runner of opts.bridges ?? []) {
       for (const tool of runner.getManifest().tools) {
         this.bridgeToolMap.set(tool.name, runner);
@@ -230,9 +268,23 @@ export class KeyweirMcpServer {
 
     if (name === "keyweir_scan_path") {
       const targetPath = String(args.targetPath ?? ".");
+      const resolvedTarget = path.resolve(targetPath);
+      if (!isPathInsideScanRoots(resolvedTarget, this.allowedScanRoots)) {
+        this.opts.audit.log({
+          kind: "mcp_blocked",
+          grantId: grant?.id,
+          grantName: grant?.name,
+          detail: `Scan blocked outside allowedScanRoots: ${targetPath}`,
+        });
+        return this.textResult(
+          { error: `Scan path "${targetPath}" is outside allowed scan roots.` },
+          true
+        );
+      }
       const report = runScan({
-        targetDir: path.resolve(targetPath),
+        targetDir: resolvedTarget,
         includeAiConfigs: Boolean(args.includeAiConfigs),
+        allowedRoots: this.allowedScanRoots,
       });
       this.opts.audit.log({
         kind: "scan",
@@ -262,6 +314,8 @@ export class KeyweirMcpServer {
           targetHost: targetUrl.hostname.toLowerCase(),
           method,
           rateLimiter: this.rateLimiter,
+          skipRateLimit: true,
+          skipQuotaChecks: true,
         });
         if (!decision.allowed) {
           this.opts.audit.log({
@@ -296,10 +350,13 @@ export class KeyweirMcpServer {
       }
 
       const secret = this.opts.vault.getSecret(secretName)!;
+      let validatedTarget;
       try {
-        await assertSafeUpstreamUrl(targetUrl, {
+        validatedTarget = await assertSafeUpstreamUrl(targetUrl, {
           allowPrivateForTests: this.opts.allowPrivateForTests,
           allowHttpForTests: this.opts.allowHttpForTests,
+          allowNonStandardPort: Boolean(this.opts.allowPrivateForTests && this.opts.allowHttpForTests),
+          lookupForTests: this.opts.lookupForTests,
         });
       } catch (err) {
         return this.textResult(
@@ -308,40 +365,203 @@ export class KeyweirMcpServer {
         );
       }
 
-      const headers: Record<string, string> = {};
-      if (args.headers && typeof args.headers === "object") {
-        for (const [k, v] of Object.entries(args.headers as Record<string, unknown>)) {
-          const lk = k.toLowerCase();
-          if (lk === "authorization" || lk === "x-api-key" || lk === "host") continue;
-          headers[lk] = String(v);
+      // Validate user-supplied headers and secret injection BEFORE consuming a quota slot (FA-M4, FA-M8).
+      let headers: Record<string, string>;
+      try {
+        if (
+          args.headers !== undefined &&
+          (typeof args.headers !== "object" || args.headers === null || Array.isArray(args.headers))
+        ) {
+          throw new Error("MCP headers argument must be a plain object.");
         }
+        headers = sanitizeOutboundHeaders((args.headers ?? {}) as Record<string, unknown>, {
+          activeGrantToken: this.opts.grantNameOrId?.startsWith(GRANT_TOKEN_PREFIX)
+            ? this.opts.grantNameOrId
+            : undefined,
+          rejectForbidden: true,
+          rejectCaseDuplicates: true,
+          rejectNonString: true,
+          label: "MCP request header",
+        });
+        applyValidatedSecretInjection(headers, targetUrl, secret);
+      } catch (err) {
+        return this.textResult(
+          { error: err instanceof Error ? err.message : "Invalid HTTP headers." },
+          true
+        );
       }
-      switch (secret.inject.kind) {
-        case "bearer":
-          headers.authorization = `Bearer ${secret.value}`;
-          break;
-        case "header":
-          headers[secret.inject.header.toLowerCase()] = `${secret.inject.prefix ?? ""}${secret.value}`;
-          break;
-        case "query":
-          targetUrl.searchParams.set(secret.inject.param, secret.value);
-          break;
-        case "basic":
-          headers.authorization = `Basic ${Buffer.from(`${secret.inject.username}:${secret.value}`).toString("base64")}`;
-          break;
+
+      const reqBody =
+        method !== "GET" && method !== "HEAD" && typeof args.body === "string"
+          ? Buffer.from(args.body, "utf8")
+          : Buffer.alloc(0);
+
+      let quotaHandle: QuotaReservationHandle | null = null;
+      if (grant) {
+        const preflightUsd = !grant.unlimitedBudget
+          ? computeConservativePreflightUsd({
+              provider: secret.provider,
+              customPricing: secret.pricing,
+              requestBody: reqBody,
+            })
+          : 0;
+        let acquired;
+        try {
+          acquired = this.quotaLedger.tryAcquire({
+            vault: this.opts.vault,
+            grantId: grant.id,
+            secretName,
+            targetHost: targetUrl.hostname.toLowerCase(),
+            method,
+            rateLimiter: this.rateLimiter,
+            preflightUsd,
+            strictBudget: this.opts.strictBudget,
+          });
+        } catch (err) {
+          return this.textResult(
+            { error: err instanceof Error ? err.message : "Quota state unavailable; failing closed." },
+            true
+          );
+        }
+        if (!acquired.allowed) {
+          this.opts.audit.log({
+            kind: "mcp_blocked",
+            grantId: grant.id,
+            grantName: grant.name,
+            secretName,
+            method,
+            host: targetUrl.hostname,
+            path: targetUrl.pathname,
+            blockedReason: acquired.reason,
+          });
+          return this.textResult({ error: acquired.reason }, true);
+        }
+        quotaHandle = acquired.reservation;
       }
 
       const startMs = Date.now();
-      const scrubber = new SecretScrubber(this.opts.vault.getAllSecretsInternal());
+      const hasCap = Boolean(grant && !grant.unlimitedBudget);
+      const allSecrets = this.opts.vault.getAllSecretsInternal();
+      const scrubber = new SecretScrubber(allSecrets);
+      let usageCommitted = false;
+      let commitAttempted = false;
+      let requestDispatched = false;
+      let responseReceived = false;
+      let upstreamStatusCode: number | undefined;
+      let lastUpstreamError: unknown;
+
       try {
-        const res = await fetch(targetUrl, {
+        // Persist durable `"dispatched"` quota state BEFORE network dispatch; block if it fails (FA-M1).
+        if (quotaHandle) {
+          try {
+            quotaHandle.markDispatched();
+          } catch (err) {
+            try {
+              quotaHandle.release();
+            } catch {
+              // ignore
+            }
+            usageCommitted = true;
+            const msg =
+              err instanceof Error
+                ? err.message
+                : "Failed to persist dispatched quota state; blocking upstream request.";
+            this.opts.audit.log({
+              kind: "mcp_blocked",
+              grantId: grant?.id,
+              grantName: grant?.name,
+              secretName,
+              method,
+              host: targetUrl.hostname,
+              path: targetUrl.pathname,
+              statusCode: 503,
+              latencyMs: Date.now() - startMs,
+              blockedReason: msg,
+            });
+            return this.textResult({ error: msg }, true);
+          }
+        }
+        requestDispatched = true;
+        const res = await pinnedHttpRequest({
+          targetUrl,
+          validated: validatedTarget,
           method,
           headers,
-          body: method !== "GET" && method !== "HEAD" && typeof args.body === "string" ? args.body : undefined,
-          redirect: "manual",
+          body: reqBody,
         });
-        const clean = scrubber.scrub(await res.text());
-        if (grant) this.opts.vault.recordGrantUsage(grant.id, 1, 0);
+        responseReceived = true;
+        upstreamStatusCode = res.statusCode ?? 502;
+        const inspected = await readAndInspectPinnedResponse({
+          res,
+          secrets: allSecrets,
+          maxCompressedBytes: this.maxResponseBytes,
+          maxDecompressedBytes: this.maxResponseBytes,
+        });
+        if (inspected.blocked) {
+          const fallbackCost = computePotentialBillingFallbackUsd({
+            provider: secret.provider,
+            method,
+            statusCode: inspected.statusCode,
+            hasBudgetCap: hasCap,
+            reservedUsd: quotaHandle?.reservedUsd ?? 0,
+            responseReceived: true,
+          });
+          commitAttempted = true;
+          quotaHandle?.commit(1, fallbackCost);
+          usageCommitted = true;
+          this.opts.audit.log({
+            kind: "mcp_blocked",
+            grantId: grant?.id,
+            grantName: grant?.name,
+            secretName,
+            method,
+            host: targetUrl.hostname,
+            path: targetUrl.pathname,
+            statusCode: inspected.statusCode,
+            latencyMs: Date.now() - startMs,
+            estimatedCostUsd: fallbackCost || undefined,
+            costSource: fallbackCost > 0 ? "fallback" : undefined,
+            redactionCount: inspected.redactionCount || undefined,
+            blockedReason: inspected.reason,
+          });
+          return this.textResult({ error: inspected.reason }, true);
+        }
+
+        const zeroUsageSuspicious =
+          !inspected.usage.invalid &&
+          inspected.usage.found &&
+          inspected.statusCode >= 200 &&
+          inspected.statusCode < 300 &&
+          inspected.usage.inputTokens === 0 &&
+          inspected.usage.outputTokens === 0;
+        const rawCostUsd = inspected.usage.invalid
+          ? Math.max(
+              quotaHandle?.reservedUsd ?? 0,
+              computeFallbackCostUsd(secret.provider, inspected.statusCode, hasCap)
+            )
+          : inspected.usage.found
+            ? estimateRequestCostUsd(
+                secret.provider,
+                inspected.usage.inputTokens,
+                inspected.usage.outputTokens,
+                secret.pricing
+              )
+            : computeFallbackCostUsd(secret.provider, inspected.statusCode, hasCap);
+        const costUsd =
+          zeroUsageSuspicious && rawCostUsd === 0
+            ? computeFallbackCostUsd(secret.provider, inspected.statusCode, hasCap)
+            : rawCostUsd;
+        const costSource = inspected.usage.invalid || (zeroUsageSuspicious && rawCostUsd === 0 && costUsd > 0)
+          ? "fallback"
+          : inspected.usage.found && !(zeroUsageSuspicious && rawCostUsd === 0)
+            ? "confirmed"
+            : costUsd > 0
+              ? "estimated"
+              : undefined;
+
+        commitAttempted = true;
+        quotaHandle?.commit(1, costUsd);
+        usageCommitted = true;
         this.opts.audit.log({
           kind: "mcp_call",
           grantId: grant?.id,
@@ -350,22 +570,53 @@ export class KeyweirMcpServer {
           method,
           host: targetUrl.hostname,
           path: targetUrl.pathname,
-          statusCode: res.status,
+          statusCode: inspected.statusCode,
           latencyMs: Date.now() - startMs,
-          redactionCount: clean.redactionCount || undefined,
+          inputTokens: inspected.usage.inputTokens || undefined,
+          outputTokens: inspected.usage.outputTokens || undefined,
+          estimatedCostUsd: costUsd || undefined,
+          costSource,
+          redactionCount: inspected.redactionCount || undefined,
           detail: name,
+          blockedReason: inspected.usage.invalid ? inspected.usage.invalidReason : undefined,
         });
         return this.textResult(
           {
-            status: res.status,
-            redactions: clean.redactionCount,
-            body: clean.text,
+            status: inspected.statusCode,
+            redactions: inspected.redactionCount,
+            ...(inspected.isText
+              ? { body: inspected.text }
+              : { bodyBase64: inspected.buffer.toString("base64"), encoding: "base64" }),
           },
-          !res.ok
+          !(inspected.statusCode >= 200 && inspected.statusCode < 300)
         );
       } catch (err) {
+        lastUpstreamError = err;
         const cleanErr = scrubber.scrub(err instanceof Error ? err.message : "Request failed.");
         return this.textResult({ error: cleanErr.text }, true);
+      } finally {
+        if (!usageCommitted && !commitAttempted) {
+          const fallbackCost = requestDispatched
+            ? computePotentialBillingFallbackUsd({
+                provider: secret.provider,
+                method,
+                statusCode: upstreamStatusCode,
+                hasBudgetCap: hasCap,
+                reservedUsd: quotaHandle?.reservedUsd ?? 0,
+                responseReceived,
+                error: lastUpstreamError,
+              })
+            : 0;
+          commitAttempted = true;
+          try {
+            quotaHandle?.commit(1, fallbackCost);
+            usageCommitted = true;
+          } catch {
+            // Preserve durable pending_commit lease in quotas.json (FA-M1).
+          }
+        } else if (usageCommitted) {
+          quotaHandle?.release();
+        }
       }
     }
 
@@ -379,6 +630,8 @@ export class KeyweirMcpServer {
         grantNameOrId: this.opts.grantNameOrId,
         allowPrivateForTests: this.opts.allowPrivateForTests,
         allowHttpForTests: this.opts.allowHttpForTests,
+        // Never return single-use confirmation tokens back to the calling AI agent (M-3).
+        returnConfirmToken: false,
       });
       return this.textResult(res, !res.ok && !res.needsConfirmation);
     }

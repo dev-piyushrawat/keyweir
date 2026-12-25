@@ -52,8 +52,8 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
 
     const vault = KeyweirVault.init({
       home: dir,
-      passphrase: "test-passphrase",
-      scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+      passphrase: "test-passphrase-123",
+      scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
     });
     vault.setSecret({
       name: "openai",
@@ -149,8 +149,8 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
       const secretVal = "msy_TEST_MESHY_3D_KEY_9988776655443322";
       const vault = KeyweirVault.init({
         home: dir,
-        passphrase: "pw",
-        scryptParams: { N: 1024, r: 8, p: 1, keyLen: 32 },
+        passphrase: "test-master-pass-123",
+        scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       vault.setSecret({ name: "meshy", value: secretVal });
       const audit = new AuditLogger(dir);

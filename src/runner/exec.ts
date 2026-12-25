@@ -27,12 +27,91 @@ export type ExecWithVaultResult = {
   durationMs: number;
 };
 
+const SAFE_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "PATHEXT",
+  "HOME",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "COMMONPROGRAMFILES(X86)",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "OS",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "USER",
+  "USERNAME",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "COLORTERM",
+  "LANG",
+  "TZ",
+  "NODE_ENV",
+  "USERDOMAIN",
+  "USERDOMAIN_ROAMINGPROFILE",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_RUNTIME_DIR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
+
+const FORBIDDEN_PARENT_ENV_KEYS = new Set([
+  "KEYWEIR_MASTER_KEY",
+  "KEYWEIR_HOME",
+]);
+
+/**
+ * Builds a minimal, sanitized child environment so parent credentials such as
+ * `KEYWEIR_MASTER_KEY`, `KEYWEIR_HOME`, and unrelated API keys never leak into
+ * spawned subprocesses (C-1).
+ */
+export function buildSanitizedChildEnv(
+  parentEnv: NodeJS.ProcessEnv,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, val] of Object.entries(parentEnv)) {
+    if (val === undefined) continue;
+    const upper = key.toUpperCase();
+    if (FORBIDDEN_PARENT_ENV_KEYS.has(upper)) continue;
+    if (
+      SAFE_ENV_ALLOWLIST.has(upper) ||
+      upper.startsWith("LC_")
+    ) {
+      clean[key] = val;
+    }
+  }
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (FORBIDDEN_PARENT_ENV_KEYS.has(key.toUpperCase())) continue;
+      clean[key] = val;
+    }
+  }
+  return clean;
+}
+
 /**
  * Spawns a subprocess with vault secrets injected strictly into child RAM (`shell: false`),
  * resolving `kwref://<handle>` env values and live-scrubbing stdout and stderr.
  */
 export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWithVaultResult> {
   const startMs = Date.now();
+  opts.vault.reloadIfChanged();
   const settings = opts.vault.getSettings();
   if (settings.killSwitch) {
     const reason = `Global emergency kill switch is active${settings.killSwitchReason ? `: ${settings.killSwitchReason}` : "."}`;
@@ -59,11 +138,25 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     grantName = grant.name;
   }
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.extraEnv };
+  // Never inherit KEYWEIR_MASTER_KEY, KEYWEIR_HOME, or arbitrary parent secrets (C-1).
+  const childEnv: NodeJS.ProcessEnv = buildSanitizedChildEnv(process.env, opts.extraEnv);
   const injectedHandles: string[] = [];
 
-  // Resolve any `kwref://<handle>` references already present in env.
-  for (const [envKey, envVal] of Object.entries(childEnv)) {
+  // Resolve any `kwref://<handle>` references found in parent env (only for the
+  // referenced key itself — never copy unrelated parent env vars!) or extraEnv.
+  const refSources: Array<[string, string | undefined]> = [
+    ...Object.entries(process.env).filter(
+      ([k, v]) =>
+        !FORBIDDEN_PARENT_ENV_KEYS.has(k.toUpperCase()) &&
+        typeof v === "string" &&
+        v.startsWith(HANDLE_PREFIX)
+    ),
+    ...Object.entries(childEnv).filter(
+      ([, v]) => typeof v === "string" && v.startsWith(HANDLE_PREFIX)
+    ),
+  ];
+
+  for (const [envKey, envVal] of refSources) {
     if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
       const handle = envVal.slice(HANDLE_PREFIX.length).trim().toLowerCase();
       if (allowedSet && !allowedSet.has(handle)) {
@@ -88,6 +181,9 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
 
   // Apply explicit `--env VAR=handle` bindings.
   for (const [envKey, handleRaw] of Object.entries(opts.envBindings ?? {})) {
+    if (FORBIDDEN_PARENT_ENV_KEYS.has(envKey.toUpperCase())) {
+      throw new Error(`Refusing to bind secret into reserved Keyweir variable "${envKey}".`);
+    }
     const handle = handleRaw.replace(/^kwref:\/\//i, "").trim().toLowerCase();
     if (allowedSet && !allowedSet.has(handle)) {
       opts.audit.log({
@@ -108,7 +204,20 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     injectedHandles.push(handle);
   }
 
-  const allSecrets: SecretEntry[] = opts.vault.getAllSecretsInternal();
+  // Also include KEYWEIR_MASTER_KEY in the scrubber if present in parent memory as defense-in-depth.
+  const allSecrets: SecretEntry[] = [...opts.vault.getAllSecretsInternal()];
+  const parentMasterKey = process.env.KEYWEIR_MASTER_KEY?.trim();
+  if (parentMasterKey && parentMasterKey.length >= 6) {
+    allSecrets.push({
+      name: "master_key",
+      value: parentMasterKey,
+      provider: "keyweir",
+      allowedHosts: [],
+      inject: { kind: "bearer" },
+      createdAt: "",
+      updatedAt: "",
+    });
+  }
   const stdoutScrubber = new StreamingScrubber(allSecrets);
   const stderrScrubber = new StreamingScrubber(allSecrets);
   let stdoutText = "";

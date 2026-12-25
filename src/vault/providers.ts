@@ -190,6 +190,7 @@ export function inferProvider(handleOrEnv: string, value?: string): ProviderSpec
 
 /**
  * Estimates USD cost conservatively based on input/output tokens and optional model pricing.
+ * Throws on non-finite or negative token counts or pricing values (N-H3).
  */
 export function estimateRequestCostUsd(
   provider: string,
@@ -197,11 +198,38 @@ export function estimateRequestCostUsd(
   outputTokens: number,
   customPricing?: TokenPricing
 ): number {
+  if (
+    typeof inputTokens !== "number" ||
+    !Number.isFinite(inputTokens) ||
+    inputTokens < 0 ||
+    typeof outputTokens !== "number" ||
+    !Number.isFinite(outputTokens) ||
+    outputTokens < 0
+  ) {
+    throw new Error("Invalid token counts for cost estimation.");
+  }
   const pricing =
     customPricing ??
-    PROVIDERS[provider]?.pricing ?? { inputPerMillionUsd: 3, outputPerMillionUsd: 12 };
+    (Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider]?.pricing : undefined) ?? {
+      inputPerMillionUsd: 3,
+      outputPerMillionUsd: 12,
+    };
+  if (
+    !pricing ||
+    typeof pricing.inputPerMillionUsd !== "number" ||
+    !Number.isFinite(pricing.inputPerMillionUsd) ||
+    pricing.inputPerMillionUsd < 0 ||
+    typeof pricing.outputPerMillionUsd !== "number" ||
+    !Number.isFinite(pricing.outputPerMillionUsd) ||
+    pricing.outputPerMillionUsd < 0
+  ) {
+    throw new Error(`Invalid pricing configuration for provider "${provider}".`);
+  }
   const cost =
-    (Math.max(0, inputTokens) / 1_000_000) * pricing.inputPerMillionUsd +
-    (Math.max(0, outputTokens) / 1_000_000) * pricing.outputPerMillionUsd;
+    (inputTokens / 1_000_000) * pricing.inputPerMillionUsd +
+    (outputTokens / 1_000_000) * pricing.outputPerMillionUsd;
+  if (!Number.isFinite(cost) || cost < 0) {
+    throw new Error("Computed request cost is not a valid non-negative finite number.");
+  }
   return Number(cost.toFixed(6));
 }
