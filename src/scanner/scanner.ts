@@ -292,8 +292,16 @@ const IGNORE_EXTENSIONS = new Set([
   ".map",
 ]);
 
-const PLACEHOLDER_RE =
-  /(?:your[_-]|example|placeholder|changeme|replace[_-]|dummy|fake[_-]|sample|xxxx|000000|123456789|abcdefg|0123456|\$\{|kwref:\/\/|REDACTED|process\.env|<[A-Z0-9_]+>|\.\.\.)/i;
+// Definite non-secret template/redaction markers that never belong in real credentials.
+const DEFINITE_PLACEHOLDER_RE =
+  /(?:\$\{|kwref:\/\/|\[REDACTED|REDACTED:keyweir|process\.env|<[A-Z0-9_]+>|\.\.\.)/i;
+// Explicit placeholder phrases/runs (avoid matching bare "sample"/"example"/"123456789"
+// embedded inside high-entropy real tokens — B-L9).
+const EXPLICIT_PLACEHOLDER_WORD_RE =
+  /(?:your[_-](?:api[_-]?key|key|token|secret|password|scoped[_-]?grant|grant|value|here)|placeholder|changeme|replace[_-](?:me|with)|dummy[_-]?(?:key|token|secret)|fake[_-](?:key|token|secret)|x{8,}|0{8,})/i;
+const DELIMITED_PLACEHOLDER_RE =
+  /(?:^|[_-])(?:example|sample|dummy|fake|your|replace)(?:[_-]|$)/i;
+const SEQUENTIAL_LOW_VALUE_RE = /^(?:0123456789|1234567890|abcdef)+$/i;
 
 export function shannonEntropy(str: string): number {
   if (!str) return 0;
@@ -309,11 +317,24 @@ export function shannonEntropy(str: string): number {
   return Number(entropy.toFixed(2));
 }
 
-function isLikelyPlaceholder(value: string): boolean {
+function isLikelyPlaceholder(value: string, isProviderRule = false): boolean {
   if (value.length < 16) return true;
-  if (PLACEHOLDER_RE.test(value)) return true;
-  // Repeated single character strings
+  if (DEFINITE_PLACEHOLDER_RE.test(value)) return true;
+  // Repeated low-diversity strings (e.g. "0000...", "xxxx...").
   if (new Set(value).size <= 3) return true;
+  if (EXPLICIT_PLACEHOLDER_WORD_RE.test(value)) return true;
+
+  const entropy = shannonEntropy(value);
+  if (isProviderRule) {
+    // High-confidence provider-prefixed tokens are skipped only for sequential filler or
+    // very low entropy — never solely because they contain "sample"/"example"/"0123456" (B-L9).
+    return SEQUENTIAL_LOW_VALUE_RE.test(value) || entropy < 3.0;
+  }
+
+  if (SEQUENTIAL_LOW_VALUE_RE.test(value)) return true;
+  if (entropy < 3.2) return true;
+  if (DELIMITED_PLACEHOLDER_RE.test(value) && entropy < 4.2) return true;
+  if (/^(?:example|sample|test|mock|demo)/i.test(value) && entropy < 4.0) return true;
   return false;
 }
 
@@ -390,7 +411,12 @@ export function scanText(
   }) => {
     const { ruleId, baseProvider, severity, minEntropy, line, column, variableName, rawValue } = params;
     if (!rawValue) return;
-    if (ruleId !== "private-key-pem" && isLikelyPlaceholder(rawValue)) return;
+    const isProviderRule =
+      ruleId !== "generic-secret-assignment" &&
+      ruleId !== "dotenv-secret-assignment" &&
+      ruleId !== "deepseek-generic" &&
+      ruleId !== "private-key-pem";
+    if (ruleId !== "private-key-pem" && isLikelyPlaceholder(rawValue, isProviderRule)) return;
 
     const entropy = shannonEntropy(rawValue);
     if (minEntropy && entropy < minEntropy) return;

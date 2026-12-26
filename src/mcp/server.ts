@@ -1,6 +1,20 @@
 import fs from "node:fs";
-import readline from "node:readline";
 import path from "node:path";
+
+/** Maximum accepted JSON-RPC line length on `serveStdio()` (1 MiB — B-L6). */
+export const MAX_MCP_LINE_BYTES = 1 * 1024 * 1024;
+/** Maximum concurrent in-flight JSON-RPC handlers in `serveStdio()` (B-L6). */
+export const MAX_MCP_CONCURRENT_REQUESTS = 8;
+/** Maximum queued pending JSON-RPC requests waiting for a concurrency slot (FR-L1). */
+export const MAX_MCP_PENDING_REQUESTS = 32;
+
+export type McpStdioOptions = {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  maxLineBytes?: number;
+  maxConcurrent?: number;
+  maxPending?: number;
+};
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
 import { GRANT_TOKEN_PREFIX, KEYWEIR_VERSION } from "../paths.js";
@@ -640,37 +654,258 @@ export class KeyweirMcpServer {
   }
 
   /**
-   * Starts reading newline-delimited JSON-RPC 2.0 messages from stdin and replying on stdout.
+   * Starts reading newline-delimited JSON-RPC 2.0 messages from `input` (default `process.stdin`)
+   * with bounded line size, bounded concurrency, bounded pending queue, secret-scrubbed
+   * internal errors, stream backpressure, and error cleanup (B-L6, FR-M4, FR-L1).
    */
-  serveStdio(): void {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      crlfDelay: Infinity,
-      terminal: false,
-    });
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      void (async () => {
-        try {
-          const parsed = JSON.parse(trimmed) as JsonRpcRequest;
-          const reply = await this.handleMessage(parsed);
-          if (reply) {
-            process.stdout.write(`${JSON.stringify(reply)}\n`);
-          }
-        } catch (err) {
-          process.stdout.write(
-            `${JSON.stringify({
-              jsonrpc: "2.0",
-              id: null,
-              error: {
-                code: -32700,
-                message: err instanceof Error ? err.message : "Invalid JSON-RPC message.",
-              },
-            })}\n`
-          );
+  serveStdio(io?: McpStdioOptions): { close: () => void } {
+    const input = io?.input ?? process.stdin;
+    const output = io?.output ?? process.stdout;
+    const maxLineBytes = io?.maxLineBytes ?? MAX_MCP_LINE_BYTES;
+    const maxConcurrent = io?.maxConcurrent ?? MAX_MCP_CONCURRENT_REQUESTS;
+    const maxPending = io?.maxPending ?? MAX_MCP_PENDING_REQUESTS;
+    if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0) {
+      throw new Error("Invalid maxLineBytes: must be a positive safe integer.");
+    }
+    if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent <= 0) {
+      throw new Error("Invalid maxConcurrent: must be a positive safe integer.");
+    }
+    if (!Number.isSafeInteger(maxPending) || maxPending < 0) {
+      throw new Error("Invalid maxPending: must be a non-negative safe integer.");
+    }
+
+    let chunks: Buffer[] = [];
+    let bufferedBytes = 0;
+    let discardingOversized = false;
+    let closed = false;
+    let inputEnded = false;
+    let outputBroken = false;
+    let inFlight = 0;
+    const pendingLines: string[] = [];
+
+    const scrubErrorMessage = (raw: unknown): string => {
+      try {
+        const msg = raw instanceof Error ? raw.message : "Internal JSON-RPC handler error.";
+        const secrets = this.opts.vault.getAllSecretsInternal();
+        return new SecretScrubber(secrets).scrub(msg).text;
+      } catch {
+        // Never emit raw unsanitized exception text if vault or scrubber fails (FR-M4).
+        return "Internal JSON-RPC handler error.";
+      }
+    };
+
+    const writeReply = (payload: Record<string, unknown>) => {
+      if (outputBroken || closed) return;
+      try {
+        output.write(`${JSON.stringify(payload)}\n`);
+      } catch {
+        outputBroken = true;
+      }
+    };
+
+    const rejectOversizedLine = () => {
+      writeReply({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `Invalid Request: JSON-RPC line exceeded maximum size (${maxLineBytes} bytes).`,
+        },
+      });
+    };
+
+    const rejectOverloadedLine = (trimmed: string) => {
+      let reqId: string | number | null = null;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          writeReply({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request: expected a JSON-RPC object." },
+          });
+          return;
         }
-      })();
-    });
+        const candidate = (parsed as Record<string, unknown>).id;
+        if (typeof candidate === "string" || typeof candidate === "number" || candidate === null) {
+          reqId = candidate;
+        }
+      } catch {
+        writeReply({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON-RPC message." },
+        });
+        return;
+      }
+      writeReply({
+        jsonrpc: "2.0",
+        id: reqId,
+        error: {
+          code: -32000,
+          message: `Server overloaded: pending request queue exceeded (${maxPending}).`,
+        },
+      });
+    };
+
+    const drainQueue = () => {
+      while (!closed && inFlight < maxConcurrent && pendingLines.length > 0) {
+        const line = pendingLines.shift()!;
+        inFlight += 1;
+        void processLine(line).finally(() => {
+          inFlight -= 1;
+          drainQueue();
+          if (!closed && !inputEnded && inFlight < maxConcurrent && pendingLines.length === 0) {
+            if (typeof input.resume === "function") {
+              input.resume();
+            }
+          }
+        });
+      }
+      if (!closed && !inputEnded && (inFlight >= maxConcurrent || pendingLines.length > 0)) {
+        if (typeof input.pause === "function") {
+          input.pause();
+        }
+      }
+    };
+
+    const processLine = async (trimmed: string): Promise<void> => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        // Never echo raw invalid input back into stdout (B-L6).
+        writeReply({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON-RPC message." },
+        });
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        writeReply({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request: expected a JSON-RPC object." },
+        });
+        return;
+      }
+      const req = parsed as JsonRpcRequest;
+      try {
+        const reply = await this.handleMessage(req);
+        if (reply) {
+          writeReply(reply);
+        }
+      } catch (err) {
+        writeReply({
+          jsonrpc: "2.0",
+          id: req.id ?? null,
+          error: { code: -32603, message: scrubErrorMessage(err) },
+        });
+      }
+    };
+
+    const enqueueLine = (rawLine: Buffer) => {
+      if (closed) return;
+      const trimmed = rawLine.toString("utf8").replace(/\r$/, "").trim();
+      if (!trimmed) return;
+      // Enforce strict queue cap even when a single chunk bursts thousands of lines (FR-L1).
+      if (inFlight >= maxConcurrent && pendingLines.length >= maxPending) {
+        rejectOverloadedLine(trimmed);
+        return;
+      }
+      pendingLines.push(trimmed);
+      drainQueue();
+    };
+
+    const onData = (rawChunk: Buffer | string) => {
+      if (closed) return;
+      const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        const nlIdx = chunk.indexOf(0x0a, offset);
+        const end = nlIdx === -1 ? chunk.byteLength : nlIdx;
+        const segment = chunk.subarray(offset, end);
+
+        if (discardingOversized) {
+          if (nlIdx !== -1) {
+            discardingOversized = false;
+            chunks = [];
+            bufferedBytes = 0;
+            offset = nlIdx + 1;
+            continue;
+          }
+          return;
+        }
+
+        if (bufferedBytes + segment.byteLength > maxLineBytes) {
+          chunks = [];
+          bufferedBytes = 0;
+          discardingOversized = nlIdx === -1;
+          rejectOversizedLine();
+          if (nlIdx === -1) return;
+          offset = nlIdx + 1;
+          continue;
+        }
+
+        if (nlIdx !== -1) {
+          const fullLine =
+            bufferedBytes === 0
+              ? segment
+              : Buffer.concat([...chunks, segment], bufferedBytes + segment.byteLength);
+          chunks = [];
+          bufferedBytes = 0;
+          enqueueLine(fullLine);
+          offset = nlIdx + 1;
+        } else {
+          if (segment.byteLength > 0) {
+            chunks.push(Buffer.from(segment));
+            bufferedBytes += segment.byteLength;
+          }
+          offset = end;
+        }
+      }
+    };
+
+    const onEnd = () => {
+      inputEnded = true;
+      if (!closed && !discardingOversized && bufferedBytes > 0) {
+        const fullLine = Buffer.concat(chunks, bufferedBytes);
+        chunks = [];
+        bufferedBytes = 0;
+        enqueueLine(fullLine);
+      } else {
+        chunks = [];
+        bufferedBytes = 0;
+      }
+    };
+
+    const onInputError = () => {
+      close();
+    };
+
+    const onOutputError = () => {
+      outputBroken = true;
+      close();
+    };
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      chunks = [];
+      bufferedBytes = 0;
+      pendingLines.length = 0;
+      input.removeListener("data", onData);
+      input.removeListener("end", onEnd);
+      input.removeListener("error", onInputError);
+      output.removeListener("error", onOutputError);
+    };
+
+    input.on("data", onData);
+    input.once("end", onEnd);
+    input.on("error", onInputError);
+    output.on("error", onOutputError);
+
+    return { close };
   }
 }

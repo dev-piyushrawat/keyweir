@@ -71,34 +71,36 @@ flowchart TD
 
 ---
 
-## 30-Second Quickstart from Source
+## 30-Second Quickstart
 
-Requires Node.js `>= 20.11.0`. **Keyweir is not yet published on npm**, so `npx keyweir` is not available. Build it locally first:
+Requires Node.js `>= 20.11.0`. **`keyweir@0.1.0` is published on npm** — run it directly with `npx keyweir` or install globally with `npm install -g keyweir`:
+
+> **Security advisory note:** Published `keyweir@0.1.0` on npm does **not** yet include the post-`v0.1.0` audit hardening fixes (Phases 2–5 and final audit remediation). Those fixes are included in `v0.1.1` on this repository, pending final CI verification and npm publication. See [Local Development](#local-development) if you want to run the current repository checkout from source.
 
 ```bash
-git clone https://github.com/dev-piyushrawat/keyweir.git
-cd keyweir
-npm install
-npm run build
-
 # Scan this project and supported AI editor configs (read-only)
-node dist/cli.js scan . --ai-configs
+npx keyweir scan . --ai-configs
 
 # Initialize the encrypted local vault
-node dist/cli.js init
+npx keyweir init
 
 # Add secrets (prompts securely in an interactive terminal)
-node dist/cli.js set openai
-node dist/cli.js set github
+npx keyweir set openai
+npx keyweir set github
 
 # Create a scoped agent grant
-node dist/cli.js grant create claude-code --secrets openai,github --rpm 60 --budget 5 --ttl 24h
+npx keyweir grant create claude-code --secrets openai,github --rpm 60 --budget 5 --ttl 24h
 
 # Start the local dashboard and proxy
-node dist/cli.js ui
+npx keyweir ui
 ```
 
-Optional: run `npm link` from the cloned repository to expose the local `keyweir` command on your PATH. This is a local development install, not an npm registry publication.
+Or install once globally:
+
+```bash
+npm install -g keyweir
+keyweir --version
+```
 
 Point any unmodified SDK at Keyweir — **no code changes needed**:
 
@@ -110,7 +112,7 @@ OPENAI_API_KEY=kw_ag_YOUR_SCOPED_GRANT
 Or run a local tool / script / game build with keys injected in RAM and stdout/stderr scrubbed live:
 
 ```bash
-node dist/cli.js run --grant claude-code --env MESHY_API_KEY=meshy -- node my-asset-script.mjs
+npx keyweir run --grant claude-code --env MESHY_API_KEY=meshy -- node my-asset-script.mjs
 ```
 
 ---
@@ -121,10 +123,10 @@ Automatically detects **Claude Desktop, Claude Code, Cursor, Gemini CLI, Windsur
 
 ```bash
 # Preview first (no writes)
-node dist/cli.js sync --migrate --dry-run
+npx keyweir sync --migrate --dry-run
 
 # Apply with automatic timestamped backups
-node dist/cli.js sync --migrate
+npx keyweir sync --migrate
 ```
 
 ---
@@ -135,15 +137,15 @@ Turn any local CLI, game engine, 3D pipeline, or REST API into a **schema-valida
 
 ```bash
 # Starter templates: blender-headless, godot-cli, rest-api, script-runner
-node dist/cli.js bridge init --template blender-headless --out blender.bridge.json
-node dist/cli.js bridge init --template godot-cli --out godot.bridge.json
-node dist/cli.js bridge init --template rest-api --out meshy.bridge.json
+npx keyweir bridge init --template blender-headless --out blender.bridge.json
+npx keyweir bridge init --template godot-cli --out godot.bridge.json
+npx keyweir bridge init --template rest-api --out meshy.bridge.json
 
 # Convert an OpenAPI 3.x spec into an MCP bridge
-node dist/cli.js bridge from-openapi examples/sample-openapi.json --secret meshy --out api.bridge.json
+npx keyweir bridge from-openapi examples/sample-openapi.json --secret meshy --out api.bridge.json
 
 # Serve a bridge as a scoped MCP server
-node dist/cli.js mcp --grant asset-bot --bridge blender.bridge.json
+npx keyweir mcp --grant asset-bot --bridge blender.bridge.json
 ```
 
 Bridge guardrails:
@@ -157,7 +159,7 @@ See ready-to-use manifests in [`examples/`](examples/), including the [Blender b
 Example self-scan output (captured from `npm run scan:self`):
 
 ```text
-Scanned 60 workspace file(s) and 0 AI config file(s).
+Scanned 65 workspace file(s) and 0 AI config file(s).
 CLEAN: zero exposed secrets detected.
 ```
 
@@ -191,7 +193,7 @@ When running `keyweir mcp`, agents receive:
 | `keyweir proxy [--port 4747]` | Start loopback zero-leak HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
 | `keyweir mcp [--grant g] [--unscoped] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
-| `keyweir sync [--client id] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
+| `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
 | `keyweir bridge init / from-openapi / validate` | Generate & validate plugin/game/3D/API MCP manifests |
 | `keyweir halt [--reason text]` / `resume` | Global emergency kill switch |
 | `keyweir audit [verify]` | Inspect logs or verify HMAC integrity chain |
@@ -203,7 +205,7 @@ When running `keyweir mcp`, agents receive:
 - **Vault encryption**: AES-256-GCM with per-write CSPRNG 12-byte IV, `scrypt` KDF (N=32768, r=8, p=1), and AAD binding `(version, vaultId)`. Entire secret map (including names & notes) is encrypted.
 - **Grant tokens**: CSPRNG `kw_ag_...` tokens are shown once and persisted strictly as SHA-256 digests compared via `crypto.timingSafeEqual`.
 - **Anti-exfiltration & SSRF**: Outbound proxy enforces HTTPS-only, rejects loopback/RFC1918/link-local/cloud-metadata IPs (including IPv4-mapped IPv6), validates local `Host` headers, disables automatic redirects, pins resolved DNS IPs, strips client auth/forwarding headers, enforces safe `gzip`/`deflate`/`br` decompression and UTF-16LE/BE/charset/BOM validation across Proxy/MCP/Bridge, and fails closed if no `allowedHosts` are set.
-- **Dashboard hardening**: Binds strictly to `127.0.0.1`, requires an ephemeral session token delivered via URL `#fragment` (or session cookie), rejects cross-origin browser requests, sends a nonce-only CSP (no `unsafe-inline`) + `X-Frame-Options: DENY`, and **never** returns plaintext secrets from any endpoint.
+- **Dashboard hardening**: Binds strictly to `127.0.0.1`, requires an ephemeral session token delivered via URL `#fragment` (sent on API requests via the `x-keyweir-session` header), rejects cross-origin browser requests, sends a nonce-only CSP (no `unsafe-inline`) + `X-Frame-Options: DENY`, and **never** returns plaintext secrets from any endpoint.
 - **Tamper-evident logs**: Every event is appended to `audit.jsonl` chained with HMAC-SHA256 and tracked by `.audit.anchor` (with query-parameter secret scrubbing); run `keyweir audit verify` to detect edits, truncation, or anchor removal. (Note: a same-user attacker with full write access to `~/.keyweir` can remove both files across restarts unless events are forwarded externally.)
 
 See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible disclosure.
@@ -212,16 +214,19 @@ See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible
 
 ## Local Development
 
+To run the current repository checkout from source (including `v0.1.1` security fixes, pending npm publication):
+
 ```bash
 git clone https://github.com/dev-piyushrawat/keyweir.git
 cd keyweir
 npm install       # installs the development dependencies
 npm run build     # compile the CLI to dist/
+node dist/cli.js --help
 npm test          # build & run the node:test suite
 npm run scan:self # scan this repository for exposed secrets
 ```
 
-Until the npm package is published, use `node dist/cli.js <command>` or optionally run `npm link` from this checkout.
+Optionally run `npm link` from this checkout to test your local build via the `keyweir` command.
 
 ---
 
@@ -229,11 +234,12 @@ Until the npm package is published, use `node dist/cli.js <command>` or optional
 
 ### Included in v0.1.0
 
+- Published on npm as `keyweir@0.1.0` (`npx keyweir` / `npm install -g keyweir`). Note: `v0.1.0` does **not** include the post-`v0.1.0` audit hardening fixes in this checkout.
 - OS-backed device-key storage adapters are implemented: Windows DPAPI, macOS Keychain (`/usr/bin/security`), and Linux Secret Service (`secret-tool`). Windows DPAPI has been verified locally; macOS and Linux execution still require testing on those operating systems.
 
-### Planned (not included in v0.1.0)
+### Planned (not included in published v0.1.0)
 
-- npm registry publication (the package is not currently published; `npx keyweir` will become available only after publication).
+- `v0.1.1` security hardening release (Phases 2–5 and final audit remediation — prepared in this repository, pending final CI verification and npm publication).
 - OpenAI-compatible multi-provider fallback and automatic failover routing.
 - Interactive `keyweir bridge play` tester in the web dashboard.
 - Pre-commit Git hook installer (`keyweir hook install`).

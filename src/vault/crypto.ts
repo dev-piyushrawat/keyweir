@@ -322,9 +322,13 @@ export function tightenPermissions(
     if (!permissionWarningEmitted) {
       permissionWarningEmitted = true;
       const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(
-        `[keyweir] Warning: failed to tighten filesystem permissions on "${targetPath}": ${msg}\n`
-      );
+      try {
+        process.stderr.write(
+          `[keyweir] Warning: failed to tighten filesystem permissions on "${targetPath}": ${msg}\n`
+        );
+      } catch {
+        // Non-strict permission warning must never throw (e.g., after atomic rename).
+      }
     }
     return false;
   }
@@ -342,17 +346,22 @@ export function atomicWriteFile(filePath: string, content: string | Buffer): voi
   }
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   const fd = fs.openSync(tmpPath, "w", 0o600);
+  let fdClosed = false;
   try {
     // Tighten ACL on the empty temp file BEFORE writing any sensitive bytes (M-6).
     tightenPermissions(tmpPath, false);
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     fs.writeFileSync(fd, buf);
     fs.fsyncSync(fd);
+    fdClosed = true;
+    fs.closeSync(fd);
   } catch (err) {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
+    if (!fdClosed) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
     }
     try {
       fs.unlinkSync(tmpPath);
@@ -361,7 +370,16 @@ export function atomicWriteFile(filePath: string, content: string | Buffer): voi
     }
     throw err;
   }
-  fs.closeSync(fd);
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    // Best-effort cleanup of orphaned temp file without masking the original rename error (AA-L1).
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
   tightenPermissions(filePath, false);
 }

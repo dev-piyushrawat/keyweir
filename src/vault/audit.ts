@@ -174,6 +174,7 @@ export class AuditLogger {
   private readonly key: Buffer;
   private secretProvider?: () => SecretEntry[];
   private observedCount = 0;
+  private rollbackFailed = false;
 
   constructor(home = getKeyweirHome()) {
     this.home = home;
@@ -268,6 +269,11 @@ export class AuditLogger {
     const sanitized = sanitizeEventFields(event, scrubber);
 
     return withFileLock(this.lockPath, () => {
+      if (this.rollbackFailed) {
+        throw new Error(
+          `CRITICAL AUDIT RECOVERY FAILURE: a prior append rollback failed on "${this.logPath}"; refusing further appends until manual inspection.`
+        );
+      }
       const { lastHash, count } = this.readTailStateUnlocked();
       const body: Omit<AuditEvent, "hash"> = {
         id: `ev_${crypto.randomBytes(6).toString("hex")}`,
@@ -283,42 +289,152 @@ export class AuditLogger {
         tightenPermissions(dir, true);
       }
       const existed = fs.existsSync(this.logPath);
-      if (!existed) {
-        const fd = fs.openSync(this.logPath, "w", 0o600);
-        try {
-          tightenPermissions(this.logPath, false);
-          fs.writeFileSync(fd, `${JSON.stringify(full)}\n`, "utf8");
-          fs.fsyncSync(fd);
-        } finally {
+      const lineBuf = Buffer.from(`${JSON.stringify(full)}\n`, "utf8");
+      const fd = fs.openSync(this.logPath, existed ? "r+" : "w", 0o600);
+      let fdClosed = false;
+      const closeFd = () => {
+        if (!fdClosed) {
+          fdClosed = true;
           fs.closeSync(fd);
         }
-      } else {
-        fs.appendFileSync(this.logPath, `${JSON.stringify(full)}\n`, {
-          encoding: "utf8",
-          mode: 0o600,
-        });
+      };
+      try {
+        let origSize = 0;
+        if (existed) {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) {
+            throw new Error(`Audit log "${this.logPath}" is not a regular file.`);
+          }
+          origSize = stat.size;
+        } else {
+          tightenPermissions(this.logPath, false);
+        }
+        try {
+          // Handle partial writes explicitly and fsync before advancing the anchor (FR-M2).
+          let written = 0;
+          while (written < lineBuf.byteLength) {
+            const n = fs.writeSync(
+              fd,
+              lineBuf,
+              written,
+              lineBuf.byteLength - written,
+              origSize + written
+            );
+            if (n <= 0) {
+              throw new Error("Short or zero-byte write while appending to audit log.");
+            }
+            written += n;
+          }
+          fs.fsyncSync(fd);
+          // Write anchor inside rollback scope so anchor failures restore/remove audit.jsonl (AA-M1).
+          writeAnchorFile(this.home, { count: count + 1, lastHash: hash });
+          this.observedCount = count + 1;
+        } catch (writeErr) {
+          const writeMsg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+          if (existed) {
+            try {
+              fs.ftruncateSync(fd, origSize);
+              try {
+                fs.fsyncSync(fd);
+              } catch {
+                // Best-effort flush of rollback when filesystem supports fsync.
+              }
+              const restoredSize = fs.fstatSync(fd).size;
+              if (restoredSize !== origSize) {
+                throw new Error(
+                  `Expected truncated size ${origSize} bytes, got ${restoredSize} bytes.`
+                );
+              }
+            } catch (rbErr) {
+              this.rollbackFailed = true;
+              const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+              throw new Error(
+                `CRITICAL AUDIT RECOVERY FAILURE: append failed (${writeMsg}) and rollback failed (${rbMsg}). Audit log "${this.logPath}" may be ahead of anchor; manual inspection required.`
+              );
+            }
+          } else {
+            // Close before unlink (required on Windows) and keep closeFd() inside the rollback
+            // handler so close failures preserve writeMsg and fail closed (AA-M2).
+            try {
+              closeFd();
+              if (fs.existsSync(this.logPath)) {
+                fs.unlinkSync(this.logPath);
+              }
+            } catch (rbErr) {
+              this.rollbackFailed = true;
+              const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+              throw new Error(
+                `CRITICAL AUDIT RECOVERY FAILURE: initial write failed (${writeMsg}) and file cleanup failed (${rbMsg}). Remove or inspect "${this.logPath}" manually.`
+              );
+            }
+          }
+          throw writeErr;
+        }
+      } finally {
+        closeFd();
       }
-      writeAnchorFile(this.home, { count: count + 1, lastHash: hash });
-      this.observedCount = count + 1;
       return full;
     });
   }
 
+  /**
+   * Reads the most recent `limit` audit events newest-first using bounded reverse
+   * seeks from EOF (splitting on raw `0x0a` bytes so multi-byte UTF-8 is preserved),
+   * avoiding full-file scans on large audit logs (B-L8).
+   */
   readRecent(limit = 200): AuditEvent[] {
     if (!fs.existsSync(this.logPath)) return [];
     const maxItems = Math.max(1, Math.min(limit, 5000));
-    const ring: AuditEvent[] = [];
-    forEachLineStreaming(this.logPath, (line) => {
+    const results: AuditEvent[] = [];
+    const fd = fs.openSync(this.logPath, "r");
+    const chunkSize = 64 * 1024;
+    let carry: Buffer = Buffer.alloc(0);
+
+    const pushLine = (lineBuf: Buffer) => {
+      if (results.length >= maxItems || lineBuf.byteLength === 0) return;
+      const line = lineBuf.toString("utf8").trim();
+      if (!line) return;
       try {
-        ring.push(JSON.parse(line) as AuditEvent);
-        if (ring.length > maxItems) {
-          ring.shift();
-        }
+        results.push(JSON.parse(line) as AuditEvent);
       } catch {
-        // skip corrupted line; verify() will report tampering
+        // Skip corrupted/partial trailing record; verify() will report tampering.
       }
-    });
-    return ring.reverse();
+    };
+
+    try {
+      const stat = fs.fstatSync(fd);
+      let pos = stat.size;
+      while (pos > 0 && results.length < maxItems) {
+        const readLen = Math.min(chunkSize, pos);
+        pos -= readLen;
+        const buf = Buffer.alloc(readLen);
+        fs.readSync(fd, buf, 0, readLen, pos);
+        const combined = carry.byteLength === 0 ? buf : Buffer.concat([buf, carry], buf.byteLength + carry.byteLength);
+
+        let end = combined.byteLength;
+        while (results.length < maxItems) {
+          const nlIdx = combined.lastIndexOf(0x0a, end - 1);
+          if (nlIdx === -1) break;
+          if (end > nlIdx + 1) {
+            pushLine(combined.subarray(nlIdx + 1, end));
+          }
+          end = nlIdx;
+          if (end === 0) break;
+        }
+        carry = end > 0 ? Buffer.from(combined.subarray(0, end)) : Buffer.alloc(0);
+        if (carry.byteLength > MAX_LINE_BYTES) {
+          // Bound carry memory on malformed newline-free tails; stop scanning further back.
+          carry = Buffer.alloc(0);
+          break;
+        }
+      }
+      if (pos === 0 && results.length < maxItems && carry.byteLength > 0) {
+        pushLine(carry);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return results;
   }
 
   /**
@@ -332,6 +448,14 @@ export class AuditLogger {
     reason?: string;
     note?: string;
   } {
+    if (this.rollbackFailed) {
+      return {
+        valid: false,
+        count: 0,
+        reason:
+          "CRITICAL AUDIT RECOVERY FAILURE: a prior append rollback failed; audit log requires manual inspection.",
+      };
+    }
     const rawAnchor = expectedAnchor ?? readAnchorFile(this.home);
     if (rawAnchor && rawAnchor.count === -1) {
       return {
@@ -415,11 +539,17 @@ export class AuditLogger {
 
     if (failure) return failure;
 
-    if (anchor && (count < anchor.count || (count === anchor.count && !timingSafeHexEqual(expectedPrev, anchor.lastHash)))) {
+    if (anchor && (count !== anchor.count || !timingSafeHexEqual(expectedPrev, anchor.lastHash))) {
+      const relation =
+        count < anchor.count
+          ? "truncation or rollback"
+          : count > anchor.count
+            ? "unanchored extra entries or anchor rollback"
+            : "anchor head hash mismatch";
       return {
         valid: false,
         count,
-        reason: `Audit log truncation or rollback detected (found ${count} event(s), anchored ${anchor.count}).`,
+        reason: `Audit log ${relation} detected (found ${count} event(s), anchored ${anchor.count}).`,
       };
     }
 

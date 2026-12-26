@@ -93,8 +93,15 @@ export {
   type ExtractedUsage,
 } from "./proxy/usage.js";
 export { KeyweirProxyServer, type ProxyServerOptions } from "./proxy/server.js";
-export { runWithVault, buildSanitizedChildEnv, type ExecWithVaultOptions, type ExecWithVaultResult } from "./runner/exec.js";
 export {
+  runWithVault,
+  buildSanitizedChildEnv,
+  DEFAULT_MAX_OUTPUT_BYTES,
+  type ExecWithVaultOptions,
+  type ExecWithVaultResult,
+} from "./runner/exec.js";
+export {
+  MAX_OPENAPI_SPEC_BYTES,
   validateBridgeManifest,
   normalizeExecutableName,
   bridgeFromOpenApi,
@@ -106,10 +113,19 @@ export {
   type ValidateManifestOptions,
 } from "./bridge/manifest.js";
 export { BridgeRunner, loadBridgeManifest, type BridgeExecutionResult } from "./bridge/runner.js";
-export { KeyweirMcpServer, type KeyweirMcpOptions } from "./mcp/server.js";
 export {
+  MAX_MCP_LINE_BYTES,
+  MAX_MCP_CONCURRENT_REQUESTS,
+  MAX_MCP_PENDING_REQUESTS,
+  KeyweirMcpServer,
+  type KeyweirMcpOptions,
+  type McpStdioOptions,
+} from "./mcp/server.js";
+export {
+  MAX_CLIENT_CONFIG_BYTES,
   detectClients,
   syncClientConfig,
+  resolveUniqueHandle,
   resolveKeyweirCommand,
   type ClientId,
   type DetectedClient,

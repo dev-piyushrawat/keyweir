@@ -17,53 +17,185 @@ import { KeyweirUiServer } from "./ui/server.js";
 import { runWithVault } from "./runner/exec.js";
 import { KeyweirMcpServer } from "./mcp/server.js";
 import {
+  MAX_OPENAPI_SPEC_BYTES,
   bridgeFromOpenApi,
   getBridgeTemplate,
   validateBridgeManifest,
   type BridgeTemplateName,
 } from "./bridge/manifest.js";
 import { BridgeRunner, loadBridgeManifest } from "./bridge/runner.js";
-import { detectClients, syncClientConfig } from "./sync/clients.js";
+import { detectClients, resolveUniqueHandle, syncClientConfig } from "./sync/clients.js";
 import { atomicWriteFile } from "./vault/crypto.js";
 
+type CommandFlagSpec = {
+  valueFlags?: readonly string[];
+  booleanFlags?: readonly string[];
+  repeatableValueFlags?: readonly string[];
+};
+
 type ParsedArgs = {
+  cmd: string | undefined;
+  sub: string | undefined;
   positionals: string[];
   flags: Record<string, string | boolean>;
+  multiFlags: Record<string, string[]>;
   passthrough: string[];
 };
+
+const VALID_BRIDGE_TEMPLATES: readonly BridgeTemplateName[] = [
+  "blender-headless",
+  "godot-cli",
+  "rest-api",
+  "script-runner",
+];
+
+const GLOBAL_FLAG_SPEC: CommandFlagSpec = {
+  booleanFlags: ["help", "version"],
+};
+
+const SUBCOMMAND_COMMANDS = new Set(["grant", "bridge", "audit"]);
+
+const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
+  help: { booleanFlags: ["help"] },
+  init: { booleanFlags: ["trust-device", "force", "help"] },
+  set: { valueFlags: ["value", "hosts", "provider", "note"], booleanFlags: ["value-stdin", "help"] },
+  list: { booleanFlags: ["json", "help"] },
+  rm: { booleanFlags: ["help"] },
+  scan: { booleanFlags: ["ai-configs", "all", "json", "fail-on-leak", "migrate", "help"] },
+  grant: { booleanFlags: ["help"] },
+  "grant create": {
+    valueFlags: ["secrets", "hosts", "rpm", "max-requests", "budget", "ttl"],
+    booleanFlags: ["help"],
+  },
+  "grant list": { booleanFlags: ["json", "help"] },
+  "grant revoke": { booleanFlags: ["help"] },
+  run: { valueFlags: ["grant"], repeatableValueFlags: ["env"], booleanFlags: ["help"] },
+  proxy: { valueFlags: ["port"], booleanFlags: ["help"] },
+  ui: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
+  serve: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
+  mcp: { valueFlags: ["grant", "bridge"], booleanFlags: ["unscoped", "help"] },
+  sync: { valueFlags: ["client", "grant", "bridge"], booleanFlags: ["migrate", "dry-run", "help"] },
+  bridge: { booleanFlags: ["help"] },
+  "bridge init": { valueFlags: ["template", "out"], booleanFlags: ["force", "help"] },
+  "bridge from-openapi": { valueFlags: ["secret", "base-url", "out"], booleanFlags: ["force", "help"] },
+  "bridge validate": { booleanFlags: ["help"] },
+  halt: { valueFlags: ["reason"], booleanFlags: ["help"] },
+  resume: { booleanFlags: ["help"] },
+  audit: { booleanFlags: ["help"] },
+  "audit verify": { booleanFlags: ["help"] },
+};
+
+function parseFlagsForSpec(
+  tokens: string[],
+  spec: CommandFlagSpec,
+  cmdLabel: string
+): { positionals: string[]; flags: Record<string, string | boolean>; multiFlags: Record<string, string[]> } {
+  const valueSet = new Set(spec.valueFlags ?? []);
+  const boolSet = new Set(spec.booleanFlags ?? []);
+  const multiSet = new Set(spec.repeatableValueFlags ?? []);
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
+
+  for (let i = 0; i < tokens.length; i++) {
+    const arg = tokens[i]!;
+    if (arg === "-h") {
+      if (!boolSet.has("help")) {
+        throw new Error(`Unknown flag "-h" for "${cmdLabel}".`);
+      }
+      flags.help = true;
+      continue;
+    }
+    if (arg === "-v") {
+      if (!boolSet.has("version")) {
+        throw new Error(`Unknown flag "-v" for "${cmdLabel}". Run \`keyweir --help\`.`);
+      }
+      flags.version = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const key = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+      const hasInline = eq !== -1;
+      const inlineVal = hasInline ? arg.slice(eq + 1) : undefined;
+      if (!key) {
+        throw new Error(`Invalid empty flag "${arg}".`);
+      }
+      if (boolSet.has(key)) {
+        if (hasInline) {
+          throw new Error(`Boolean flag "--${key}" does not accept a value.`);
+        }
+        flags[key] = true;
+        continue;
+      }
+      if (valueSet.has(key) || multiSet.has(key)) {
+        let value: string;
+        if (hasInline) {
+          value = inlineVal!;
+        } else {
+          const next = tokens[i + 1];
+          if (next === undefined || next.startsWith("--")) {
+            throw new Error(`Flag "--${key}" requires a value.`);
+          }
+          value = next;
+          i++;
+        }
+        if (value.trim() === "") {
+          throw new Error(`Flag "--${key}" must not be empty.`);
+        }
+        if (multiSet.has(key)) {
+          (multiFlags[key] ??= []).push(value);
+        } else {
+          if (Object.hasOwn(flags, key)) {
+            throw new Error(`Duplicate flag "--${key}" is not allowed.`);
+          }
+          flags[key] = value;
+        }
+        continue;
+      }
+      throw new Error(`Unknown flag "--${key}" for command "${cmdLabel}". Run \`keyweir --help\`.`);
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      throw new Error(`Unknown flag "${arg}" for command "${cmdLabel}". Run \`keyweir --help\`.`);
+    }
+    positionals.push(arg);
+  }
+  return { positionals, flags, multiFlags };
+}
 
 function parseArgs(argv: string[]): ParsedArgs {
   const dashDash = argv.indexOf("--");
   const head = dashDash === -1 ? argv : argv.slice(0, dashDash);
   const passthrough = dashDash === -1 ? [] : argv.slice(dashDash + 1);
-  const positionals: string[] = [];
-  const flags: Record<string, string | boolean> = {};
 
-  for (let i = 0; i < head.length; i++) {
-    const arg = head[i]!;
-    if (arg.startsWith("--")) {
-      const eq = arg.indexOf("=");
-      if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
-      } else {
-        const key = arg.slice(2);
-        const next = head[i + 1];
-        if (next && !next.startsWith("-")) {
-          flags[key] = next;
-          i++;
-        } else {
-          flags[key] = true;
-        }
-      }
-    } else if (arg === "-h") {
-      flags.help = true;
-    } else if (arg === "-v") {
-      flags.version = true;
-    } else {
-      positionals.push(arg);
+  if (head.length === 0 || head[0]!.startsWith("-")) {
+    const parsed = parseFlagsForSpec(head, GLOBAL_FLAG_SPEC, "keyweir");
+    if (parsed.positionals.length > 0 && !parsed.flags.help && !parsed.flags.version) {
+      throw new Error(`Unexpected argument "${parsed.positionals[0]}" before command. Run \`keyweir --help\`.`);
     }
+    return { cmd: undefined, sub: undefined, ...parsed, passthrough };
   }
-  return { positionals, flags, passthrough };
+
+  const cmd = head[0]!;
+  let sub: string | undefined;
+  let restStart = 1;
+  if (SUBCOMMAND_COMMANDS.has(cmd) && head.length > 1 && !head[1]!.startsWith("-")) {
+    sub = head[1]!;
+    restStart = 2;
+  }
+
+  const specKey = sub && Object.hasOwn(COMMAND_FLAG_SPECS, `${cmd} ${sub}`)
+    ? `${cmd} ${sub}`
+    : Object.hasOwn(COMMAND_FLAG_SPECS, cmd)
+      ? cmd
+      : undefined;
+
+  if (!specKey) {
+    throw new Error(`Unknown command "${cmd}". Run \`keyweir --help\`.`);
+  }
+
+  const parsed = parseFlagsForSpec(head.slice(restStart), COMMAND_FLAG_SPECS[specKey]!, specKey);
+  return { cmd, sub, ...parsed, passthrough };
 }
 
 function promptLine(question: string, hidden = false): Promise<string> {
@@ -133,9 +265,9 @@ USAGE
 
   keyweir sync [--client <id>] [--migrate] [--dry-run]
                                                    Wire Keyweir into Claude/Cursor/Gemini/VS Code
-  keyweir bridge init --template <name> [--out keyweir.bridge.json]
+  keyweir bridge init --template <name> [--out keyweir.bridge.json] [--force]
                                                    Templates: blender-headless, godot-cli, rest-api, script-runner
-  keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file]
+  keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]
   keyweir bridge validate <manifest.json>          Validate a bridge manifest
 
   keyweir halt [--reason <text>]                   Emergency global kill switch ON
@@ -144,34 +276,151 @@ USAGE
 `);
 }
 
-function parseLimitArg(raw: string | boolean | undefined, fallback: number | "unlimited"): number | "unlimited" {
+function parseLimitArg(
+  raw: string | boolean | undefined,
+  fallback: number | "unlimited",
+  flagName: string,
+  options?: { integer?: boolean }
+): number | "unlimited" {
   if (raw === undefined) return fallback;
   if (typeof raw !== "string") {
-    throw new Error(`Invalid limit value "${String(raw)}". Provide a non-negative number or "unlimited".`);
+    throw new Error(`Invalid --${flagName} value "${String(raw)}". Provide a non-negative number or "unlimited".`);
   }
   const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    throw new Error(`Flag "--${flagName}" must not be empty. Provide a non-negative number or "unlimited".`);
+  }
   if (trimmed === "unlimited") return "unlimited";
-  if (!trimmed) return fallback;
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    throw new Error(`Invalid --${flagName} value "${raw}". Provide a finite non-negative number or "unlimited".`);
+  }
   const n = Number(trimmed);
   if (!Number.isFinite(n) || n < 0) {
-    throw new Error(`Invalid limit value "${raw}". Provide a finite non-negative number or "unlimited".`);
+    throw new Error(`Invalid --${flagName} value "${raw}". Provide a finite non-negative number or "unlimited".`);
+  }
+  if (options?.integer && !Number.isSafeInteger(n)) {
+    throw new Error(`Invalid --${flagName} value "${raw}". Must be a safe non-negative integer or "unlimited".`);
   }
   return n;
 }
 
 function parseTtlSeconds(raw: string | boolean | undefined): number | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const m = raw.trim().match(/^(\d+)(s|m|h|d)?$/i);
-  if (!m) throw new Error(`Invalid TTL "${raw}". Examples: 30m, 24h, 7d.`);
+  if (raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid --ttl value "${String(raw)}". Examples: 30m, 24h, 7d.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('Flag "--ttl" must not be empty. Examples: 30m, 24h, 7d.');
+  }
+  const m = trimmed.match(/^(\d+)(s|m|h|d)?$/i);
+  if (!m) throw new Error(`Invalid --ttl "${raw}". Examples: 30m, 24h, 7d.`);
   const n = Number(m[1]);
   const unit = (m[2] ?? "s").toLowerCase();
   const mult = unit === "d" ? 86400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1;
-  return n * mult;
+  const total = n * mult;
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    throw new Error(`Invalid --ttl "${raw}": must be a positive duration (e.g. 30m, 24h, 7d).`);
+  }
+  return total;
+}
+
+function parsePortArg(raw: string | boolean | undefined, fallback: number, flagName: string): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid --${flagName} value "${String(raw)}". Must be an integer between 1 and 65535.`);
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --${flagName} value "${raw}". Must be an integer between 1 and 65535.`);
+  }
+  const port = Number(trimmed);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid --${flagName} value "${raw}". Must be an integer between 1 and 65535.`);
+  }
+  return port;
+}
+
+function parseEnvBindings(rawValues: string[] | undefined): Record<string, string> {
+  const envBindings: Record<string, string> = {};
+  if (!rawValues) return envBindings;
+  for (const rawEntry of rawValues) {
+    const items = rawEntry.split(",");
+    for (const item of items) {
+      const trimmedItem = item.trim();
+      if (!trimmedItem) {
+        throw new Error(`Invalid --env value "${rawEntry}": empty assignment entry.`);
+      }
+      const eq = trimmedItem.indexOf("=");
+      if (eq === -1) {
+        throw new Error(`Invalid --env assignment "${trimmedItem}": expected VAR=handle.`);
+      }
+      const key = trimmedItem.slice(0, eq).trim();
+      const val = trimmedItem.slice(eq + 1).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        throw new Error(`Invalid --env variable name "${key}" in "${trimmedItem}".`);
+      }
+      if (!val) {
+        throw new Error(`Invalid --env assignment "${trimmedItem}": handle value must not be empty.`);
+      }
+      envBindings[key] = val;
+    }
+  }
+  return envBindings;
+}
+
+function parseCommaListFlag(raw: string | boolean | undefined, flagName: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(`Flag "--${flagName}" requires a comma-separated value.`);
+  }
+  const items = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (items.length === 0) {
+    throw new Error(`Flag "--${flagName}" must contain at least one non-empty entry.`);
+  }
+  return items;
+}
+
+function readBoundedUtf8File(filePath: string, maxBytes: number, label: string): string {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`${label} "${filePath}" is not a regular file.`);
+    }
+    if (stat.size > maxBytes) {
+      throw new Error(
+        `${label} "${filePath}" exceeds maximum allowed size (${maxBytes} bytes).`
+      );
+    }
+    const chunks: Buffer[] = [];
+    const buf = Buffer.alloc(64 * 1024);
+    let total = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.byteLength, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(
+          `${label} "${filePath}" grew beyond maximum allowed size (${maxBytes} bytes) while reading.`
+        );
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function refuseOverwriteWithoutForce(outPath: string, force: boolean): void {
+  if (fs.existsSync(outPath) && !force) {
+    throw new Error(`Output file "${outPath}" already exists. Pass --force to overwrite.`);
+  }
 }
 
 async function main(): Promise<void> {
-  const { positionals, flags, passthrough } = parseArgs(process.argv.slice(2));
-  const cmd = positionals[0];
+  const { cmd, sub, positionals, flags, multiFlags, passthrough } = parseArgs(process.argv.slice(2));
 
   if (flags.version) {
     console.log(KEYWEIR_VERSION);
@@ -212,7 +461,7 @@ async function main(): Promise<void> {
     }
 
     case "set": {
-      const handle = positionals[1];
+      const handle = positionals[0];
       if (!handle) throw new Error("Usage: keyweir set <handle> [--value-stdin]");
       const vault = await openVaultInteractive();
       let val: string;
@@ -227,10 +476,7 @@ async function main(): Promise<void> {
       } else {
         val = await promptLine(`Value for kwref://${handle}: `, true);
       }
-      const allowedHosts =
-        typeof flags.hosts === "string"
-          ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
-          : undefined;
+      const allowedHosts = parseCommaListFlag(flags.hosts, "hosts");
       const masked = vault.setSecret({
         name: handle,
         value: val,
@@ -265,7 +511,7 @@ async function main(): Promise<void> {
     }
 
     case "rm": {
-      const handle = positionals[1];
+      const handle = positionals[0];
       if (!handle) throw new Error("Usage: keyweir rm <handle>");
       const vault = await openVaultInteractive();
       const ok = vault.deleteSecret(handle);
@@ -276,7 +522,7 @@ async function main(): Promise<void> {
     }
 
     case "scan": {
-      const targetDir = positionals[1] ?? process.cwd();
+      const targetDir = positionals[0] ?? process.cwd();
       const includeAiConfigs = Boolean(flags["ai-configs"] || flags.all);
       const { report, internalHits } = runScanInternal({ targetDir, includeAiConfigs });
       audit.log({ kind: "scan", detail: `${targetDir} (${report.findings.length} findings)` });
@@ -298,20 +544,15 @@ async function main(): Promise<void> {
           }
           const baseHandle = normalizeHandleName(hit.suggestedHandle);
           const fp = secretFingerprint(hit.rawValue);
-          const existingFp = existingByName.get(baseHandle);
-          if (existingFp === fp) {
+          const resolved = resolveUniqueHandle(baseHandle, fp, (h) => existingByName.get(h));
+          if (resolved.status === "duplicate") {
             skippedDuplicates++;
             continue;
           }
-          let finalHandle = baseHandle;
-          if (existingFp !== undefined) {
-            finalHandle = normalizeHandleName(`${baseHandle.slice(0, 57)}_${fp.slice(0, 6)}`);
-            if (existingByName.get(finalHandle) === fp) {
-              skippedDuplicates++;
-              continue;
-            }
+          if (resolved.status === "renamed") {
             renamedCollisions++;
           }
+          const finalHandle = resolved.handle;
           vault.setSecret({
             name: finalHandle,
             value: hit.rawValue,
@@ -355,24 +596,26 @@ async function main(): Promise<void> {
     }
 
     case "grant": {
-      const sub = positionals[1];
-      const vault = await openVaultInteractive();
       if (sub === "create") {
-        const name = positionals[2];
+        const name = positionals[0];
         if (!name || typeof flags.secrets !== "string") {
           throw new Error("Usage: keyweir grant create <name> --secrets openai,github [--hosts ...] [--rpm 60] [--budget 5] [--ttl 24h]");
         }
+        const allowedSecrets = parseCommaListFlag(flags.secrets, "secrets")!;
+        const allowedHosts = parseCommaListFlag(flags.hosts, "hosts");
+        const maxRequestsPerMinute = parseLimitArg(flags.rpm, 60, "rpm", { integer: true });
+        const maxRequestsTotal = parseLimitArg(flags["max-requests"], "unlimited", "max-requests", { integer: true });
+        const maxBudgetUsd = parseLimitArg(flags.budget, "unlimited", "budget");
+        const ttlSeconds = parseTtlSeconds(flags.ttl);
+        const vault = await openVaultInteractive();
         const { grant, rawToken } = vault.createGrant({
           name,
-          allowedSecrets: flags.secrets.split(",").map((s) => s.trim()).filter(Boolean),
-          allowedHosts:
-            typeof flags.hosts === "string"
-              ? flags.hosts.split(",").map((s) => s.trim()).filter(Boolean)
-              : undefined,
-          maxRequestsPerMinute: parseLimitArg(flags.rpm, 60),
-          maxRequestsTotal: parseLimitArg(flags["max-requests"], "unlimited"),
-          maxBudgetUsd: parseLimitArg(flags.budget, "unlimited"),
-          ttlSeconds: parseTtlSeconds(flags.ttl),
+          allowedSecrets,
+          allowedHosts,
+          maxRequestsPerMinute,
+          maxRequestsTotal,
+          maxBudgetUsd,
+          ttlSeconds,
         });
         audit.log({ kind: "grant_op", grantId: grant.id, grantName: grant.name, detail: "Created grant" });
         console.log(`Created grant "${grant.name}" (${grant.id})`);
@@ -380,8 +623,13 @@ async function main(): Promise<void> {
         return;
       }
       if (sub === "list") {
+        const vault = await openVaultInteractive();
         const grants = vault.listGrants();
-        if (flags.json) return console.log(JSON.stringify(grants, null, 2));
+        if (flags.json) {
+          // Never expose tokenHash digests in CLI JSON output (B-L1, matching UI /api/overview).
+          const safeGrants = grants.map(({ tokenHash: _omit, ...rest }) => rest);
+          return console.log(JSON.stringify(safeGrants, null, 2));
+        }
         if (grants.length === 0) return console.log("No grants created yet.");
         for (const g of grants) {
           console.log(
@@ -391,8 +639,9 @@ async function main(): Promise<void> {
         return;
       }
       if (sub === "revoke") {
-        const target = positionals[2];
+        const target = positionals[0];
         if (!target) throw new Error("Usage: keyweir grant revoke <id-or-name>");
+        const vault = await openVaultInteractive();
         if (!vault.revokeGrant(target)) throw new Error(`Grant "${target}" not found.`);
         audit.log({ kind: "grant_op", detail: `Revoked grant ${target}` });
         console.log(`Revoked grant "${target}".`);
@@ -405,15 +654,9 @@ async function main(): Promise<void> {
       if (passthrough.length === 0) {
         throw new Error("Usage: keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]");
       }
+      const envBindings = parseEnvBindings(multiFlags.env);
       const vault = await openVaultInteractive();
       audit.setSecretProvider(() => vault.getAllSecretsInternal());
-      const envBindings: Record<string, string> = {};
-      if (typeof flags.env === "string") {
-        for (const pair of flags.env.split(",")) {
-          const [k, v] = pair.split("=");
-          if (k && v) envBindings[k.trim()] = v.trim();
-        }
-      }
       const res = await runWithVault({
         vault,
         audit,
@@ -429,9 +672,9 @@ async function main(): Promise<void> {
     }
 
     case "proxy": {
+      const port = parsePortArg(flags.port, DEFAULT_PROXY_PORT, "port");
       const vault = await openVaultInteractive();
       audit.setSecretProvider(() => vault.getAllSecretsInternal());
-      const port = flags.port ? Number(flags.port) : DEFAULT_PROXY_PORT;
       const proxy = new KeyweirProxyServer({ vault, audit, port });
       const info = await proxy.start();
       console.log(`Keyweir zero-leak proxy listening on ${info.url}`);
@@ -443,10 +686,10 @@ async function main(): Promise<void> {
 
     case "ui":
     case "serve": {
+      const proxyPort = parsePortArg(flags["proxy-port"], DEFAULT_PROXY_PORT, "proxy-port");
+      const uiPort = parsePortArg(flags.port, DEFAULT_UI_PORT, "port");
       const vault = await openVaultInteractive();
       audit.setSecretProvider(() => vault.getAllSecretsInternal());
-      const proxyPort = flags["proxy-port"] ? Number(flags["proxy-port"]) : DEFAULT_PROXY_PORT;
-      const uiPort = flags.port ? Number(flags.port) : DEFAULT_UI_PORT;
       const proxy = new KeyweirProxyServer({ vault, audit, port: proxyPort });
       const proxyInfo = await proxy.start();
       const ui = new KeyweirUiServer({
@@ -526,39 +769,54 @@ async function main(): Promise<void> {
     }
 
     case "bridge": {
-      const sub = positionals[1];
       if (sub === "init") {
-        const tpl = (typeof flags.template === "string"
-          ? flags.template
-          : "blender-headless") as BridgeTemplateName;
+        const tplRaw = typeof flags.template === "string" ? flags.template : "blender-headless";
+        if (!VALID_BRIDGE_TEMPLATES.includes(tplRaw as BridgeTemplateName)) {
+          throw new Error(
+            `Unknown bridge template "${tplRaw}". Valid templates: ${VALID_BRIDGE_TEMPLATES.join(", ")}.`
+          );
+        }
+        const tpl = tplRaw as BridgeTemplateName;
         const manifest = getBridgeTemplate(tpl);
         const outPath = path.resolve(
           typeof flags.out === "string" ? flags.out : "keyweir.bridge.json"
         );
+        refuseOverwriteWithoutForce(outPath, Boolean(flags.force));
         atomicWriteFile(outPath, JSON.stringify(manifest, null, 2));
         console.log(`Created ${tpl} bridge manifest at ${outPath}`);
         return;
       }
       if (sub === "from-openapi") {
-        const specFile = positionals[2];
+        const specFile = positionals[0];
         const secretHandle = typeof flags.secret === "string" ? flags.secret : "";
         if (!specFile || !secretHandle) {
-          throw new Error("Usage: keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file]");
+          throw new Error("Usage: keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]");
         }
-        const raw = JSON.parse(fs.readFileSync(path.resolve(specFile), "utf8")) as Record<string, unknown>;
-        const manifest = bridgeFromOpenApi(raw, {
-          secretHandle,
-          baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : undefined,
-        });
         const outPath = path.resolve(
           typeof flags.out === "string" ? flags.out : "keyweir.bridge.json"
         );
+        refuseOverwriteWithoutForce(outPath, Boolean(flags.force));
+        const specText = readBoundedUtf8File(
+          path.resolve(specFile),
+          MAX_OPENAPI_SPEC_BYTES,
+          "OpenAPI spec"
+        );
+        let raw: unknown;
+        try {
+          raw = JSON.parse(specText);
+        } catch {
+          throw new Error(`OpenAPI spec "${specFile}" is not valid JSON.`);
+        }
+        const manifest = bridgeFromOpenApi(raw as Record<string, unknown>, {
+          secretHandle,
+          baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : undefined,
+        });
         atomicWriteFile(outPath, JSON.stringify(manifest, null, 2));
         console.log(`Converted OpenAPI spec into ${manifest.tools.length} MCP bridge tool(s) at ${outPath}`);
         return;
       }
       if (sub === "validate") {
-        const file = positionals[2] ?? "keyweir.bridge.json";
+        const file = positionals[0] ?? "keyweir.bridge.json";
         const { manifest } = loadBridgeManifest(file);
         console.log(`VALID: "${manifest.name}" (${manifest.tools.length} tool(s))`);
         return;
@@ -584,17 +842,30 @@ async function main(): Promise<void> {
     }
 
     case "audit": {
-      const sub = positionals[1];
       if (sub === "verify") {
         const res = audit.verify();
         if (res.valid) {
-          console.log(`INTACT: HMAC audit chain verified across ${res.count} event(s).`);
+          // Never report missing audit log + anchor files as a clean "INTACT" history (B-L2).
+          if (res.count === 0 && res.note && /no audit log or anchor/i.test(res.note)) {
+            console.log(`NO AUDIT LOG: 0 event(s) verified.`);
+          } else {
+            console.log(`INTACT: HMAC audit chain verified across ${res.count} event(s).`);
+          }
+          if (res.note) {
+            console.log(`Note: ${res.note}`);
+          }
         } else {
           const where = res.brokenAtLine !== undefined ? ` at line ${res.brokenAtLine}` : "";
           console.error(`TAMPERED${where}: ${res.reason}`);
+          if (res.note) {
+            console.error(`Note: ${res.note}`);
+          }
           process.exitCode = 1;
         }
         return;
+      }
+      if (sub !== undefined) {
+        throw new Error(`Unknown audit subcommand "${sub}". Usage: keyweir audit [verify]`);
       }
       const events = audit.readRecent(30);
       for (const e of events) {

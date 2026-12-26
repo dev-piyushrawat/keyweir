@@ -316,22 +316,14 @@ export type AssertSafeUpstreamOptions = {
 };
 
 /**
- * Validates scheme, absence of URL userinfo, port policy, hostname, and ALL resolved IPs,
- * returning a single pinned IP address so the HTTP client connects directly to that
- * validated IP without performing a second DNS lookup (H-1, H-2, N-M8, N-L2).
+ * Synchronously validates URL port policy and rejects loopback, `.local`, `.internal`,
+ * and private/reserved IP literals (reused by both `assertSafeUpstreamUrl()` and offline
+ * validators such as `bridgeFromOpenApi()` — H-1, N-M8, B-M2).
  */
-export async function assertSafeUpstreamUrl(
+export function assertSafeStaticDestination(
   target: URL,
-  options: AssertSafeUpstreamOptions = {}
-): Promise<ValidatedUpstreamTarget> {
-  if (target.protocol !== "https:") {
-    if (!(options.allowHttpForTests && target.protocol === "http:")) {
-      throw new Error(`Blocked non-HTTPS upstream protocol "${target.protocol}". Only HTTPS is permitted.`);
-    }
-  }
-  if (target.username || target.password) {
-    throw new Error("Blocked upstream URL containing embedded userinfo credentials.");
-  }
+  options: { allowNonStandardPort?: boolean } = {}
+): { hostname: string; strippedHost: string; literalFamily: number } {
   if (!options.allowNonStandardPort) {
     const defaultPort = target.protocol === "https:" ? "443" : "80";
     if (target.port !== "" && target.port !== defaultPort) {
@@ -349,14 +341,6 @@ export async function assertSafeUpstreamUrl(
   const strippedHost = hostname.replace(/^\[|\]$/g, "");
   const literalFamily = net.isIP(strippedHost);
 
-  if (options.allowPrivateForTests) {
-    return {
-      hostname,
-      pinnedAddress: literalFamily ? strippedHost : null,
-      family: literalFamily === 4 || literalFamily === 6 ? literalFamily : null,
-    };
-  }
-
   if (
     hostname === "localhost" ||
     hostname.endsWith(".localhost") ||
@@ -366,10 +350,57 @@ export async function assertSafeUpstreamUrl(
     throw new Error(`Blocked SSRF target hostname "${hostname}".`);
   }
 
-  if (literalFamily) {
-    if (isPrivateOrReservedIp(strippedHost)) {
-      throw new Error(`Blocked private/reserved IP address "${hostname}".`);
+  if (literalFamily && isPrivateOrReservedIp(strippedHost)) {
+    throw new Error(`Blocked private/reserved IP address "${hostname}".`);
+  }
+
+  return { hostname, strippedHost, literalFamily };
+}
+
+/**
+ * Validates scheme, absence of URL userinfo, port policy, hostname, and ALL resolved IPs,
+ * returning a single pinned IP address so the HTTP client connects directly to that
+ * validated IP without performing a second DNS lookup (H-1, H-2, N-M8, N-L2).
+ */
+export async function assertSafeUpstreamUrl(
+  target: URL,
+  options: AssertSafeUpstreamOptions = {}
+): Promise<ValidatedUpstreamTarget> {
+  if (target.protocol !== "https:") {
+    if (!(options.allowHttpForTests && target.protocol === "http:")) {
+      throw new Error(`Blocked non-HTTPS upstream protocol "${target.protocol}". Only HTTPS is permitted.`);
     }
+  }
+  if (target.username || target.password) {
+    throw new Error("Blocked upstream URL containing embedded userinfo credentials.");
+  }
+  if (options.allowPrivateForTests) {
+    if (!options.allowNonStandardPort) {
+      const defaultPort = target.protocol === "https:" ? "443" : "80";
+      if (target.port !== "" && target.port !== defaultPort) {
+        throw new Error(
+          `Blocked non-standard upstream port "${target.port}". Only default port ${defaultPort} is permitted.`
+        );
+      }
+    }
+    const hostname = target.hostname.toLowerCase().replace(/\.$/, "");
+    if (!hostname) {
+      throw new Error("Upstream URL is missing a hostname.");
+    }
+    const strippedHost = hostname.replace(/^\[|\]$/g, "");
+    const literalFamily = net.isIP(strippedHost);
+    return {
+      hostname,
+      pinnedAddress: literalFamily ? strippedHost : null,
+      family: literalFamily === 4 || literalFamily === 6 ? literalFamily : null,
+    };
+  }
+
+  const { hostname, strippedHost, literalFamily } = assertSafeStaticDestination(target, {
+    allowNonStandardPort: options.allowNonStandardPort,
+  });
+
+  if (literalFamily) {
     return {
       hostname,
       pinnedAddress: strippedHost,

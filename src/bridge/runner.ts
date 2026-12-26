@@ -619,6 +619,7 @@ export class BridgeRunner {
           cwd,
           envBindings: tool.action.secretEnv,
           grantNameOrId: params.grantNameOrId,
+          quotaReservation: cmdQuota ?? undefined,
           timeoutMs: tool.action.timeoutMs ?? 60_000,
         });
         cmdCommitAttempted = true;
@@ -750,9 +751,16 @@ export class BridgeRunner {
     }
 
     // Validate headers and secret injection via shared validator BEFORE consuming a quota slot (FA-M4, FA-M8).
+    // Interpolate `{{param}}` values first (e.g. OpenAPI `in: "header"` params, B-M2) so CRLF/control-char,
+    // forbidden-header, and grant-token checks enforce the final resolved header values.
     let headers: Record<string, string>;
     try {
-      const sanitized = sanitizeOutboundHeaders(tool.action.headers ?? {}, {
+      const interpolatedHeaders: Record<string, unknown> = {};
+      for (const [hName, hVal] of Object.entries(tool.action.headers ?? {})) {
+        interpolatedHeaders[hName] =
+          typeof hVal === "string" ? interpolate(hVal, validatedArgs, false) : hVal;
+      }
+      const sanitized = sanitizeOutboundHeaders(interpolatedHeaders, {
         activeGrantToken: params.grantNameOrId?.startsWith(GRANT_TOKEN_PREFIX)
           ? params.grantNameOrId
           : undefined,

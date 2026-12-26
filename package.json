@@ -1,6 +1,6 @@
 {
   "name": "keyweir",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-trust local API key vault, scoped HTTP proxy, MCP config sync, and plugin bridge for AI agents. Zero Docker. Zero runtime dependencies.",
   "type": "module",
   "bin": {

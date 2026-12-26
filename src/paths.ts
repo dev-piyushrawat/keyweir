@@ -36,7 +36,7 @@ export function getBridgesDir(home = getKeyweirHome()): string {
   return path.join(home, "bridges");
 }
 
-export const KEYWEIR_VERSION = "0.1.0";
+export const KEYWEIR_VERSION = "0.1.1";
 export const HANDLE_PREFIX = "kwref://";
 export const GRANT_TOKEN_PREFIX = "kw_ag_";
 export const DEFAULT_PROXY_PORT = 4747;

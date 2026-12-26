@@ -794,6 +794,15 @@ export class KeyweirVault {
     }
 
     return this.mutateLocked(() => {
+      const normalizedName = cleanName.toLowerCase();
+      const duplicate = Object.values(this.data.grants).find(
+        (g) => g.name.toLowerCase() === normalizedName
+      );
+      if (duplicate) {
+        throw new Error(
+          `Grant "${cleanName}" already exists (conflicts with "${duplicate.name}"; grant names must be unique, case-insensitive).`
+        );
+      }
       const missing = allowedSecrets.filter((s) => !Object.hasOwn(this.data.secrets, s));
       if (missing.length > 0) {
         throw new Error(`Unknown secret handle(s): ${missing.join(", ")}`);

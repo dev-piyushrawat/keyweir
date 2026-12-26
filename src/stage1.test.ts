@@ -23,9 +23,10 @@ describe("Stage 1: Vault Crypto & Storage", () => {
         passphrase: "correct-horse-battery-staple",
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
+      const testOpenAi = ["sk", "proj", "TestSecretValueForUnitTesting1234567890"].join("-");
       vault.setSecret({
         name: "openai",
-        value: "sk-proj-TestSecretValueForUnitTesting1234567890",
+        value: testOpenAi,
       });
       // Raw vault file on disk must never contain plaintext secret or handle name
       const disk = fs.readFileSync(vault.vaultPath, "utf8");
@@ -41,7 +42,7 @@ describe("Stage 1: Vault Crypto & Storage", () => {
       assert.equal(reopened.listSecrets()[0]?.name, "openai");
       assert.equal(
         reopened.getSecret("openai")?.value,
-        "sk-proj-TestSecretValueForUnitTesting1234567890"
+        testOpenAi
       );
 
       // Wrong passphrase fails closed

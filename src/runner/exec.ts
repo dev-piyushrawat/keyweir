@@ -1,9 +1,19 @@
 import { spawn } from "node:child_process";
+import path from "node:path";
 import { HANDLE_PREFIX } from "../paths.js";
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
+import {
+  DEFAULT_RESERVATION_LEASE_MS,
+  QuotaLedger,
+  RateLimiter,
+  type QuotaReservationHandle,
+} from "../proxy/policy.js";
 import { StreamingScrubber } from "../security/scrub.js";
 import type { SecretEntry } from "../types.js";
+
+/** Default per-stream (stdout / stderr) in-memory capture ceiling for `runWithVault()` (1 MiB). */
+export const DEFAULT_MAX_OUTPUT_BYTES = 1 * 1024 * 1024;
 
 export type ExecWithVaultOptions = {
   vault: KeyweirVault;
@@ -13,6 +23,18 @@ export type ExecWithVaultOptions = {
   cwd?: string;
   envBindings?: Record<string, string>; // VAR_NAME -> secret handle name
   grantNameOrId?: string;
+  /**
+   * Optional pre-acquired `QuotaLedger` reservation owned by the caller (e.g. `BridgeRunner`).
+   * When omitted and `grantNameOrId` is set, `runWithVault()` acquires, durably marks
+   * dispatched, and settles a cross-process reservation itself (B-H1).
+   */
+  quotaReservation?: QuotaReservationHandle;
+  /**
+   * Maximum scrubbed UTF-8 bytes captured in `stdoutText` and in `stderrText` (independently).
+   * Defaults to `DEFAULT_MAX_OUTPUT_BYTES` (1 MiB). Excess data is still scrubbed and
+   * streamed to `opts.stdout`/`opts.stderr`, never buffered in full (B-L6).
+   */
+  maxOutputBytes?: number;
   extraEnv?: Record<string, string>;
   timeoutMs?: number;
   stdout?: NodeJS.WritableStream;
@@ -24,8 +46,65 @@ export type ExecWithVaultResult = {
   redactionCount: number;
   stdoutText: string;
   stderrText: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
   durationMs: number;
 };
+
+function sliceUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !input) return "";
+  const buf = Buffer.from(input, "utf8");
+  if (buf.byteLength <= maxBytes) return input;
+  let end = maxBytes;
+  let leadIdx = end - 1;
+  while (leadIdx >= 0 && (buf[leadIdx]! & 0xc0) === 0x80) {
+    leadIdx--;
+  }
+  if (leadIdx >= 0) {
+    const lead = buf[leadIdx]!;
+    const seqLen =
+      (lead & 0x80) === 0 ? 1 :
+      (lead & 0xe0) === 0xc0 ? 2 :
+      (lead & 0xf0) === 0xe0 ? 3 :
+      (lead & 0xf8) === 0xf0 ? 4 : 1;
+    if (leadIdx + seqLen > maxBytes) {
+      end = leadIdx;
+    }
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function createBoundedCapture(label: "stdout" | "stderr", maxBytes: number) {
+  const parts: string[] = [];
+  let capturedBytes = 0;
+  let truncated = false;
+  return {
+    append(scrubbedChunk: string): void {
+      if (!scrubbedChunk || truncated) return;
+      const chunkBytes = Buffer.byteLength(scrubbedChunk, "utf8");
+      const remaining = maxBytes - capturedBytes;
+      if (chunkBytes <= remaining) {
+        parts.push(scrubbedChunk);
+        capturedBytes += chunkBytes;
+        return;
+      }
+      if (remaining > 0) {
+        const prefix = sliceUtf8Bytes(scrubbedChunk, remaining);
+        if (prefix) {
+          parts.push(prefix);
+          capturedBytes += Buffer.byteLength(prefix, "utf8");
+        }
+      }
+      truncated = true;
+    },
+    finalize(): { text: string; truncated: boolean } {
+      if (truncated) {
+        parts.push(`\n[keyweir: ${label} truncated at ${maxBytes} bytes]\n`);
+      }
+      return { text: parts.join(""), truncated };
+    },
+  };
+}
 
 const SAFE_ENV_ALLOWLIST = new Set([
   "PATH",
@@ -111,6 +190,16 @@ export function buildSanitizedChildEnv(
  */
 export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWithVaultResult> {
   const startMs = Date.now();
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  if (
+    typeof maxOutputBytes !== "number" ||
+    !Number.isFinite(maxOutputBytes) ||
+    !Number.isInteger(maxOutputBytes) ||
+    maxOutputBytes < 0
+  ) {
+    throw new Error("Invalid maxOutputBytes: must be a non-negative finite integer.");
+  }
+
   opts.vault.reloadIfChanged();
   const settings = opts.vault.getSettings();
   if (settings.killSwitch) {
@@ -204,6 +293,48 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     injectedHandles.push(handle);
   }
 
+  // Enforce persistent cross-process request/RPM/budget/expiry/kill-switch quotas for
+  // direct grant-bound `runWithVault()` / `keyweir run --grant` calls (B-H1), reusing
+  // `QuotaLedger` + `RateLimiter` semantics from `BridgeRunner` (FA-M1, FA-M5).
+  // Skip acquiring a second lease when caller (e.g. `BridgeRunner`) passes its active handle.
+  let cmdQuota: QuotaReservationHandle | null = null;
+  let cmdCommitted = false;
+  let cmdCommitAttempted = false;
+  if (grantId && !opts.quotaReservation) {
+    const persistentLimiter = new RateLimiter(path.join(opts.vault.home, "ratelimit.json"));
+    const quotaLedger = new QuotaLedger(path.join(opts.vault.home, "quotas.json"));
+    const firstBound = [...new Set(injectedHandles)][0];
+    const hasBoundSecret = Boolean(firstBound);
+    const timeoutBudgetMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 60_000;
+    // Pass `method: "POST"` intentionally (matching `BridgeRunner`, FA-M5): local
+    // subprocesses can perform arbitrary mutating actions, so grants restricted to
+    // read-only HTTP methods (e.g. `allowedMethods: ["GET"]`) fail closed here.
+    const acquired = quotaLedger.tryAcquire({
+      vault: opts.vault,
+      grantId,
+      secretName: hasBoundSecret ? firstBound! : "command",
+      targetHost: "command",
+      method: "POST",
+      rateLimiter: persistentLimiter,
+      preflightUsd: 0,
+      skipHostCheck: true,
+      skipSecretCheck: !hasBoundSecret,
+      leaseMs: Math.max(DEFAULT_RESERVATION_LEASE_MS, timeoutBudgetMs + 60_000),
+    });
+    if (!acquired.allowed) {
+      opts.audit.log({
+        kind: "exec_blocked",
+        grantId,
+        grantName,
+        secretName: hasBoundSecret ? firstBound : undefined,
+        detail: opts.command,
+        blockedReason: acquired.reason,
+      });
+      throw new Error(acquired.reason);
+    }
+    cmdQuota = acquired.reservation;
+  }
+
   // Also include KEYWEIR_MASTER_KEY in the scrubber if present in parent memory as defense-in-depth.
   const allSecrets: SecretEntry[] = [...opts.vault.getAllSecretsInternal()];
   const parentMasterKey = process.env.KEYWEIR_MASTER_KEY?.trim();
@@ -220,65 +351,117 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
   }
   const stdoutScrubber = new StreamingScrubber(allSecrets);
   const stderrScrubber = new StreamingScrubber(allSecrets);
-  let stdoutText = "";
-  let stderrText = "";
+  const stdoutCapture = createBoundedCapture("stdout", maxOutputBytes);
+  const stderrCapture = createBoundedCapture("stderr", maxOutputBytes);
 
-  const exitCode = await new Promise<number>((resolve, reject) => {
-    const child = spawn(opts.command, opts.args, {
-      cwd: opts.cwd ?? process.cwd(),
-      env: childEnv,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    let timer: NodeJS.Timeout | undefined;
-    if (opts.timeoutMs && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        reject(new Error(`Command timed out after ${opts.timeoutMs}ms.`));
-      }, opts.timeoutMs);
+  let exitCode: number;
+  try {
+    // Persist durable `"dispatched"` state BEFORE spawning subprocess (FA-M1, B-H1).
+    if (cmdQuota) {
+      try {
+        cmdQuota.markDispatched();
+      } catch (err) {
+        try {
+          cmdQuota.release();
+        } catch {
+          // ignore
+        }
+        cmdCommitted = true;
+        throw err;
+      }
     }
 
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      const clean = stdoutScrubber.push(chunk);
-      if (clean) {
-        stdoutText += clean;
-        opts.stdout?.write(clean);
+    exitCode = await new Promise<number>((resolve, reject) => {
+      const child = spawn(opts.command, opts.args, {
+        cwd: opts.cwd ?? process.cwd(),
+        env: childEnv,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      let finished = false;
+      let timer: NodeJS.Timeout | undefined;
+      const settleReject = (err: Error) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        reject(err);
+      };
+      const settleResolve = (code: number) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        resolve(code);
+      };
+
+      if (opts.timeoutMs && opts.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          settleReject(new Error(`Command timed out after ${opts.timeoutMs}ms.`));
+        }, opts.timeoutMs);
       }
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        const clean = stdoutScrubber.push(chunk);
+        if (clean) {
+          stdoutCapture.append(clean);
+          opts.stdout?.write(clean);
+        }
+      });
+
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        const clean = stderrScrubber.push(chunk);
+        if (clean) {
+          stderrCapture.append(clean);
+          opts.stderr?.write(clean);
+        }
+      });
+
+      child.once("error", (err) => {
+        settleReject(err);
+      });
+
+      child.once("close", (code) => {
+        const tailOut = stdoutScrubber.flush();
+        if (tailOut) {
+          stdoutCapture.append(tailOut);
+          opts.stdout?.write(tailOut);
+        }
+        const tailErr = stderrScrubber.flush();
+        if (tailErr) {
+          stderrCapture.append(tailErr);
+          opts.stderr?.write(tailErr);
+        }
+        settleResolve(code ?? 1);
+      });
     });
 
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      const clean = stderrScrubber.push(chunk);
-      if (clean) {
-        stderrText += clean;
-        opts.stderr?.write(clean);
+    if (cmdQuota) {
+      cmdCommitAttempted = true;
+      cmdQuota.commit(1, 0);
+      cmdCommitted = true;
+    }
+  } finally {
+    if (cmdQuota) {
+      if (!cmdCommitted && !cmdCommitAttempted) {
+        cmdCommitAttempted = true;
+        try {
+          cmdQuota.commit(1, 0);
+          cmdCommitted = true;
+        } catch {
+          // Preserve durable dispatched/pending_commit lease in quotas.json (FA-M1).
+        }
+      } else if (cmdCommitted) {
+        cmdQuota.release();
       }
-    });
+    }
+  }
 
-    child.once("error", (err) => {
-      if (timer) clearTimeout(timer);
-      reject(err);
-    });
-
-    child.once("close", (code) => {
-      if (timer) clearTimeout(timer);
-      const tailOut = stdoutScrubber.flush();
-      if (tailOut) {
-        stdoutText += tailOut;
-        opts.stdout?.write(tailOut);
-      }
-      const tailErr = stderrScrubber.flush();
-      if (tailErr) {
-        stderrText += tailErr;
-        opts.stderr?.write(tailErr);
-      }
-      resolve(code ?? 1);
-    });
-  });
-
+  const outCap = stdoutCapture.finalize();
+  const errCap = stderrCapture.finalize();
   const redactionCount = stdoutScrubber.getTotalRedactions() + stderrScrubber.getTotalRedactions();
   const durationMs = Date.now() - startMs;
 
@@ -293,5 +476,13 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     detail: opts.command,
   });
 
-  return { exitCode, redactionCount, stdoutText, stderrText, durationMs };
+  return {
+    exitCode,
+    redactionCount,
+    stdoutText: outCap.text,
+    stderrText: errCap.text,
+    stdoutTruncated: outCap.truncated,
+    stderrTruncated: errCap.truncated,
+    durationMs,
+  };
 }
