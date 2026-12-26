@@ -6,4 +6,4 @@ We are committed to making participation in Keyweir a welcoming, respectful, and
 - Focus feedback on ideas and code rather than individuals.
 - Respect maintainers' time and security boundaries.
 
-Report unacceptable behavior privately to the repository maintainers via GitHub Security / email listed on the maintainer's profile.
+Report unacceptable behavior privately using the maintainer contact listed on the GitHub profile. (Use [GitHub Security Advisories](https://github.com/dev-piyushrawat/keyweir/security/advisories/new) only for security vulnerabilities, not general conduct reports.)

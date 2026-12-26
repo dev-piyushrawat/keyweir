@@ -12,6 +12,7 @@ Thank you for helping build zero-trust tooling for AI agents!
 
 ```bash
 npm install
+npm run build
 npm run typecheck
 npm test
 npm run scan:self
@@ -22,9 +23,10 @@ npm run scan:self
 - Additional provider specs in `src/vault/providers.ts`
 - New game/3D/automation bridge templates in `src/bridge/manifest.ts` (Unity, Unreal, FFmpeg, ComfyUI, etc.)
 - Leak scanner rules in `src/scanner/scanner.ts` (with false-positive tests!)
-- OS keychain adapters (macOS Keychain, Windows DPAPI, Linux Secret Service)
+- Native macOS/Linux verification and hardening for existing OS keychain adapters (Windows DPAPI, macOS Keychain, Linux Secret Service)
 
 ## Pull Requests
 
 - Keep PRs focused and include `node:test` coverage for behavior changes.
 - Ensure `npm test` and `npm run scan:self` pass before submitting.
+- Never commit `~/.keyweir`, vault files, `.env` files, or real credentials.

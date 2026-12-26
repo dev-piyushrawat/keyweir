@@ -9,6 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/dev-piyushrawat/keyweir/actions/workflows/ci.yml"><img src="https://github.com/dev-piyushrawat/keyweir/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://www.npmjs.com/package/keyweir"><img src="https://img.shields.io/npm/v/keyweir.svg" alt="npm version" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/node-%3E%3D20.11.0-339933.svg" alt="Node.js >= 20.11.0" />
   <img src="https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg" alt="Zero runtime dependencies" />
@@ -73,9 +74,9 @@ flowchart TD
 
 ## 30-Second Quickstart
 
-Requires Node.js `>= 20.11.0`. **`keyweir@0.1.0` is published on npm** — run it directly with `npx keyweir` or install globally with `npm install -g keyweir`:
+Requires Node.js `>= 20.11.0`. **`keyweir@0.1.1` is published on npm** — run it directly with `npx keyweir` or install globally with `npm install -g keyweir`:
 
-> **Security advisory note:** Published `keyweir@0.1.0` on npm does **not** yet include the post-`v0.1.0` audit hardening fixes (Phases 2–5 and final audit remediation). Those fixes are included in `v0.1.1` on this repository, pending final CI verification and npm publication. See [Local Development](#local-development) if you want to run the current repository checkout from source.
+> **Upgrade note:** If you previously installed `keyweir@0.1.0`, upgrade to `0.1.1` (`npm install -g keyweir@latest` or `npx keyweir@latest`) to get the Phases 2–5 and final audit security hardening. See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ```bash
 # Scan this project and supported AI editor configs (read-only)
@@ -114,6 +115,15 @@ Or run a local tool / script / game build with keys injected in RAM and stdout/s
 ```bash
 npx keyweir run --grant claude-code --env MESHY_API_KEY=meshy -- node my-asset-script.mjs
 ```
+
+Example self-scan output (captured from `npm run scan:self`):
+
+```text
+Scanned 65 workspace file(s) and 0 AI config file(s).
+CLEAN: zero exposed secrets detected.
+```
+
+This is an example result for that scan, not a guarantee that every workspace will be clean.
 
 ---
 
@@ -154,16 +164,11 @@ Bridge guardrails:
 - Destructive tools support `requireConfirm: true` (two-step dry-run + single-use CSPRNG confirm token printed out-of-band to stderr by default).
 - HTTP actions use vault secret handles, strict host allowlists, SSRF blocking, and response scrubbing.
 
-See ready-to-use manifests in [`examples/`](examples/), including the [Blender bridge manifest](examples/blender.bridge.json). It defines `blender_run_script` with workspace-confined `.blend` and Python script paths, literal `argv` arguments, a 120-second timeout, and a 12-calls-per-minute limit.
-
-Example self-scan output (captured from `npm run scan:self`):
-
-```text
-Scanned 65 workspace file(s) and 0 AI config file(s).
-CLEAN: zero exposed secrets detected.
-```
-
-This is an example result for that scan, not a guarantee that every workspace will be clean.
+See ready-to-use manifests and demos in [`examples/`](examples/):
+- [`examples/blender.bridge.json`](examples/blender.bridge.json) — `blender_run_script` with workspace-confined `.blend` and Python script paths, literal `argv` arguments, a 120-second timeout, and a 12-calls-per-minute limit.
+- [`examples/godot.bridge.json`](examples/godot.bridge.json) — headless Godot project check and confirmation-gated release export.
+- [`examples/sample-openapi.json`](examples/sample-openapi.json) — sample OpenAPI 3.x spec for `keyweir bridge from-openapi`.
+- [`examples/openai-proxy-demo.mjs`](examples/openai-proxy-demo.mjs) — calling OpenAI through the local proxy using only a scoped `kw_ag_...` grant token.
 
 ---
 
@@ -182,19 +187,22 @@ When running `keyweir mcp`, agents receive:
 
 | Command | Description |
 |---|---|
+| `keyweir --version` (`-v`) / `--help` (`-h`) | Print CLI version or usage reference |
 | `keyweir init [--trust-device] [--force]` | Create encrypted AES-256-GCM vault in `~/.keyweir/vault.enc.json` |
-| `keyweir set <handle> [--hosts a,b] [--provider p]` | Seal or rotate an API key (hidden TTY prompt) |
+| `keyweir set <handle> [--value-stdin] [--hosts a,b] [--provider p] [--note text]` | Seal or rotate an API key (hidden TTY prompt or stdin) |
 | `keyweir list [--json]` | List masked handles & fingerprints (never values) |
 | `keyweir rm <handle>` | Remove a secret handle and prune it from grants |
-| `keyweir scan [dir] [--ai-configs] [--fail-on-leak] [--migrate]` | Detect exposed keys in repos and editor configs |
-| `keyweir grant create <name> --secrets a,b [--rpm N] [--budget USD] [--ttl 24h]` | Mint a SHA-256-hashed scoped agent token |
-| `keyweir grant list` / `revoke <id-or-name>` | Inspect or instantaneously revoke grants |
+| `keyweir scan [dir] [--ai-configs] [--all] [--json] [--fail-on-leak] [--migrate]` | Detect exposed keys in repos and editor configs |
+| `keyweir grant create <name> --secrets a,b [--hosts h1,h2] [--rpm N] [--max-requests N] [--budget USD] [--ttl 24h]` | Mint a SHA-256-hashed scoped agent token |
+| `keyweir grant list [--json]` / `revoke <id-or-name>` | Inspect or instantaneously revoke grants |
 | `keyweir run [--grant g] [--env VAR=handle] -- <cmd> [args...]` | Inject secrets in RAM & scrub stdout/stderr |
 | `keyweir proxy [--port 4747]` | Start loopback zero-leak HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
 | `keyweir mcp [--grant g] [--unscoped] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
 | `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
-| `keyweir bridge init / from-openapi / validate` | Generate & validate plugin/game/3D/API MCP manifests |
+| `keyweir bridge init --template <name> [--out file] [--force]` | Scaffold a starter bridge manifest |
+| `keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]` | Convert OpenAPI 3.x specs into an MCP bridge |
+| `keyweir bridge validate [file]` | Validate a bridge manifest |
 | `keyweir halt [--reason text]` / `resume` | Global emergency kill switch |
 | `keyweir audit [verify]` | Inspect logs or verify HMAC integrity chain |
 
@@ -214,7 +222,7 @@ See [SECURITY.md](SECURITY.md) for full threat model, non-goals, and responsible
 
 ## Local Development
 
-To run the current repository checkout from source (including `v0.1.1` security fixes, pending npm publication):
+To run this repository checkout from source or contribute changes:
 
 ```bash
 git clone https://github.com/dev-piyushrawat/keyweir.git
@@ -230,16 +238,15 @@ Optionally run `npm link` from this checkout to test your local build via the `k
 
 ---
 
-## v0.1.0 Scope & Roadmap
+## Release Scope & Roadmap
 
-### Included in v0.1.0
+### Included in v0.1.1 (latest on npm)
 
-- Published on npm as `keyweir@0.1.0` (`npx keyweir` / `npm install -g keyweir`). Note: `v0.1.0` does **not** include the post-`v0.1.0` audit hardening fixes in this checkout.
+- Published on npm as `keyweir@0.1.1` (`npx keyweir` / `npm install -g keyweir`), including Phases 2–5 and final audit remediation. See [CHANGELOG.md](CHANGELOG.md).
 - OS-backed device-key storage adapters are implemented: Windows DPAPI, macOS Keychain (`/usr/bin/security`), and Linux Secret Service (`secret-tool`). Windows DPAPI has been verified locally; macOS and Linux execution still require testing on those operating systems.
 
-### Planned (not included in published v0.1.0)
+### Planned (not yet released)
 
-- `v0.1.1` security hardening release (Phases 2–5 and final audit remediation — prepared in this repository, pending final CI verification and npm publication).
 - OpenAI-compatible multi-provider fallback and automatic failover routing.
 - Interactive `keyweir bridge play` tester in the web dashboard.
 - Pre-commit Git hook installer (`keyweir hook install`).

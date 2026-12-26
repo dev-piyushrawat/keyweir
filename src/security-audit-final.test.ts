@@ -24,25 +24,28 @@ function synthSecret(tag: string): string {
 }
 
 describe("Final Release-Readiness Remediation: FR-M1, FR-M2, FR-M3, FR-M4 & FR-L1", () => {
-  it("FR-M1: v0.1.1 metadata stays consistent and README accurately reflects published keyweir@0.1.0 without claiming v0.1.1 is published", () => {
+  it("FR-M1: v0.1.1 metadata and README accurately reflect published keyweir@0.1.1", () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version?: string };
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
 
     assert.equal(pkg.version, "0.1.1");
     assert.equal(KEYWEIR_VERSION, pkg.version);
-    assert.match(changelog, /^## 0\.1\.1\b/m);
+    assert.match(changelog, /^## 0\.1\.1 — Security Hardening \(2026-12-26\)/m);
+    assert.equal(/## 0\.1\.1.*\(Unreleased\)/i.test(changelog), false);
 
     assert.equal(/not yet published on npm/i.test(readme), false);
     assert.equal(/not currently published/i.test(readme), false);
-    assert.equal(/(?:v0\.1\.1|keyweir@0\.1\.1) is published/i.test(readme), false);
+    assert.equal(/pending.*verification and.*publication/i.test(readme), false);
+    assert.match(readme, /`keyweir@0\.1\.1` is published on npm/);
+    assert.match(readme, /img\.shields\.io\/npm\/v\/keyweir/);
     assert.match(readme, /npx keyweir/);
     assert.match(readme, /npm install -g keyweir/);
     assert.match(readme, /## Local Development/);
-    assert.match(readme, /does \*\*not\*\*.*post-`v0\.1\.0`/is);
-    assert.match(readme, /Phases 2–5 and final audit remediation/);
+    assert.match(readme, /Phases 2–5 and final audit/);
     assert.match(readme, /\[--grant g\] \[--bridge file\]/);
-    assert.match(readme, /pending.*verification and.*publication/i);
+    assert.match(readme, /CHANGELOG\.md/);
+    assert.match(readme, /upgrade to `0\.1\.1`/i);
   });
 
   it("FR-M2: rolls back failed initial writes, partial appends, and fsync failures; fails closed on rollback failure", () => {

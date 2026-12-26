@@ -2,7 +2,7 @@
 
 All notable changes to [dev-piyushrawat/keyweir](https://github.com/dev-piyushrawat/keyweir) are documented in this file.
 
-## 0.1.1 — Security Hardening (Unreleased)
+## 0.1.1 — Security Hardening (2026-12-26)
 
 - **Subprocess Quota Integrity & Bounded Capture (`B-H1`, `B-L4`, `B-L6`)**: `runWithVault()` and `keyweir run --grant` now share persistent cross-process `QuotaLedger` / `RateLimiter` enforcement (reusing caller-owned `BridgeRunner` reservations without double-charging), keeping read-only `allowedMethods: ["GET"]` grants fail-closed against subprocess execution. `createGrant()` enforces case-insensitive unique grant names atomically. Subprocess `stdoutText`/`stderrText` capture is bounded to `DEFAULT_MAX_OUTPUT_BYTES` (1 MiB per stream) with UTF-8-safe slicing and live secret scrubbing across truncation boundaries.
 - **Strict CLI Validation & Output Hardening (`B-M1`, `B-L1`, `B-L2`, `B-L3`)**: Per-command flag allowlists reject unknown, duplicate, missing, empty, and malformed flags, limits, TTLs, ports (`1–65535` validated before starting listeners), and `--env` assignments (supporting repeatable `--env`). `grant list --json` strips `tokenHash`. `audit verify` prints `res.note` and reports `NO AUDIT LOG:` instead of `INTACT:` when both files are absent. `bridge init` and `bridge from-openapi` refuse to overwrite existing files without `--force`.

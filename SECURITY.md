@@ -3,13 +3,21 @@
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
-Instead, use GitHub's **Private Vulnerability Reporting** ([Report a vulnerability](https://github.com/dev-piyushrawat/keyweir/security/advisories/new)) or contact the maintainers directly with:
+Instead, use GitHub's **Private Vulnerability Reporting** ([Report a vulnerability](https://github.com/dev-piyushrawat/keyweir/security/advisories/new)) and include:
 
 - Affected version / commit
 - Minimal reproduction steps
 - Impact assessment
 
 We aim to acknowledge reports within 72 hours and ship fixes promptly.
+
+## Supported Versions
+
+| Version | Supported | Notes |
+|---|---|---|
+| `0.1.1` | Yes | Current release on npm and GitHub |
+| `0.1.0` | No | Missing Phases 2–5 and final audit remediation — upgrade to `0.1.1` |
+| `< 0.1.0` | No | Pre-release / staging builds |
 
 ## Threat Model & Protections
 
