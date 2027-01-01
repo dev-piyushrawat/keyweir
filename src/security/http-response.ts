@@ -1,6 +1,7 @@
 import type http from "node:http";
 import zlib from "node:zlib";
 import { Transform } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { SecretEntry } from "../types.js";
 import { BinarySecretDetector, SecretScrubber, StreamingScrubber } from "./scrub.js";
 import { StreamingUsageExtractor, type ExtractedUsage } from "../proxy/usage.js";
@@ -164,6 +165,7 @@ export class SafeResponseBodyInspector {
   private headResolved = false;
   private utf16OddByte: Buffer | null = null;
   private utf16Decoder: TextDecoder | null = null;
+  private readonly utf8Decoder = new StringDecoder("utf8");
   private blockedLabel: string | null = null;
   private utf16Rewritten = false;
 
@@ -360,7 +362,7 @@ export class SafeResponseBodyInspector {
           reason: "Unexpected NUL byte in UTF-8/ASCII textual response; refusing possible disguised UTF-16/binary payload.",
         };
       }
-      decoded = payload.toString("utf8");
+      decoded = this.utf8Decoder.write(payload);
     }
 
     this.usageExtractor!.push(decoded);
@@ -462,6 +464,13 @@ export class SafeResponseBodyInspector {
             reason: `Malformed trailing ${this.mode.toUpperCase()} surrogate in upstream response; failing closed.`,
           };
         }
+      }
+    } else if (this.mode === "utf8") {
+      const rest = this.utf8Decoder.end();
+      if (rest) {
+        this.usageExtractor!.push(rest);
+        const cleanRest = this.streamScrubber!.push(rest);
+        if (cleanRest) parts.push(Buffer.from(cleanRest, "utf8"));
       }
     }
 
