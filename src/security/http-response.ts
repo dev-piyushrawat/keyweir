@@ -1,133 +1,37 @@
 import type http from "node:http";
-import zlib from "node:zlib";
 import { Transform } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { SecretEntry } from "../types.js";
 import { BinarySecretDetector, SecretScrubber, StreamingScrubber } from "./scrub.js";
 import { StreamingUsageExtractor, type ExtractedUsage } from "../proxy/usage.js";
+import {
+  MAX_COMPRESSED_BYTES,
+  MAX_DECOMPRESSED_BYTES,
+  createSafeDecompressStream,
+  normalizeContentEncoding,
+  type DecompressStreamResult,
+} from "./http-compression.js";
+import {
+  UTF8_CHARSETS,
+  detectUtfBom,
+  isTextualContentType,
+  parseResponseCharset,
+  replaceContentTypeCharsetUtf8,
+  type BomEncoding,
+} from "./http-charset.js";
 
-export const MAX_COMPRESSED_BYTES = 15 * 1024 * 1024;
-export const MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024;
-
-export type DecompressStreamResult =
-  | { input: Transform; output: Transform; supported: true }
-  | { input: null; output: null; supported: false }
-  | { input: null; output: null; supported: true };
-
-/**
- * Normalizes a response Content-Encoding header value. Rejects duplicate/chained
- * encodings (e.g. `"gzip, gzip"` or `"br, gzip"`) so every HTTP client fails closed
- * on ambiguous compression layers (N-H1).
- */
-export function normalizeContentEncoding(raw: string | string[] | undefined): string {
-  if (raw === undefined) return "";
-  if (Array.isArray(raw)) {
-    if (raw.length === 0) return "";
-    if (raw.length > 1) return raw.join(", ").trim().toLowerCase();
-    return (raw[0] ?? "").trim().toLowerCase();
-  }
-  return raw.trim().toLowerCase();
-}
-
-/**
- * Creates a bounded zlib decompression stream for `gzip`/`x-gzip`, `deflate`, or `br`.
- * Fails closed (`supported: false`) for any unsupported or chained encoding, and
- * destroys the decoder immediately if decompressed bytes exceed `maxDecompressedBytes` (N-H1).
- */
-export function createSafeDecompressStream(
-  contentEncoding: string | string[] | undefined,
-  maxDecompressedBytes = MAX_DECOMPRESSED_BYTES
-): DecompressStreamResult {
-  const enc = normalizeContentEncoding(contentEncoding);
-  if (!enc || enc === "identity") {
-    return { input: null, output: null, supported: true };
-  }
-  let decoder: Transform;
-  if (enc === "gzip" || enc === "x-gzip") {
-    decoder = zlib.createGunzip();
-  } else if (enc === "deflate") {
-    decoder = zlib.createInflate();
-  } else if (enc === "br") {
-    decoder = zlib.createBrotliDecompress();
-  } else {
-    return { input: null, output: null, supported: false };
-  }
-
-  let total = 0;
-  const limiter = new Transform({
-    transform(chunk: Buffer, _encoding, cb) {
-      total += chunk.byteLength;
-      if (total > maxDecompressedBytes) {
-        const err = new Error(
-          `Decompressed response exceeded limit (${maxDecompressedBytes} bytes).`
-        );
-        decoder.destroy(err);
-        cb(err);
-        return;
-      }
-      cb(null, chunk);
-    },
-  });
-  decoder.on("error", (err) => limiter.destroy(err));
-  decoder.pipe(limiter);
-  return { input: decoder, output: limiter, supported: true };
-}
-
-export function isTextualContentType(ct: string | undefined): boolean {
-  if (!ct) return true;
-  const lower = ct.toLowerCase();
-  return (
-    lower.includes("json") ||
-    lower.includes("text/") ||
-    lower.includes("xml") ||
-    lower.includes("javascript") ||
-    lower.includes("event-stream") ||
-    lower.includes("urlencoded")
-  );
-}
-
-const CHARSET_PARAM_RE = /;\s*charset\s*=\s*(?:"([^"]*)"|([^\s;]+))/gi;
-const UTF8_CHARSETS = new Set(["utf-8", "utf8", "us-ascii", "ascii"]);
-
-/**
- * Extracts and normalizes the declared `charset` parameter from a `Content-Type` header.
- * Returns `"__ambiguous__"` if duplicate/conflicting `charset` parameters appear (FA-H1).
- */
-export function parseResponseCharset(contentType: string | undefined): string | null {
-  if (!contentType) return null;
-  CHARSET_PARAM_RE.lastIndex = 0;
-  let found: string | null = null;
-  let m: RegExpExecArray | null;
-  while ((m = CHARSET_PARAM_RE.exec(contentType)) !== null) {
-    const val = (m[1] ?? m[2] ?? "").trim().toLowerCase();
-    if (!val) return "__ambiguous__";
-    if (found !== null) return "__ambiguous__";
-    found = val;
-  }
-  return found;
-}
-
-export function replaceContentTypeCharsetUtf8(contentType: string | undefined): string {
-  if (!contentType) return "text/plain; charset=utf-8";
-  if (/;\s*charset\s*=/i.test(contentType)) {
-    return contentType.replace(/;\s*charset\s*=\s*(?:"[^"]*"|[^\s;]+)/gi, "; charset=utf-8");
-  }
-  return `${contentType}; charset=utf-8`;
-}
-
-export type BomEncoding = "utf-16le" | "utf-16be" | "utf-32" | null;
-
-export function detectUtfBom(buf: Buffer): BomEncoding {
-  if (buf.byteLength >= 4) {
-    if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0xfe && buf[3] === 0xff) return "utf-32";
-    if (buf[0] === 0xff && buf[1] === 0xfe && buf[2] === 0x00 && buf[3] === 0x00) return "utf-32";
-  }
-  if (buf.byteLength >= 2) {
-    if (buf[0] === 0xff && buf[1] === 0xfe) return "utf-16le";
-    if (buf[0] === 0xfe && buf[1] === 0xff) return "utf-16be";
-  }
-  return null;
-}
+export {
+  MAX_COMPRESSED_BYTES,
+  MAX_DECOMPRESSED_BYTES,
+  createSafeDecompressStream,
+  normalizeContentEncoding,
+  isTextualContentType,
+  parseResponseCharset,
+  replaceContentTypeCharsetUtf8,
+  detectUtfBom,
+  type DecompressStreamResult,
+  type BomEncoding,
+};
 
 type InspectorMode =
   | "binary"
@@ -696,3 +600,4 @@ export async function readAndInspectPinnedResponse(params: {
     contentType: inspector.getOutputContentType(),
   };
 }
+
