@@ -236,7 +236,9 @@ export function withFileLock<T>(
   fn: () => T,
   options: FileLockOptions = {}
 ): T {
-  const timeoutMs = options.timeoutMs ?? 5000;
+  // Windows spawns icacls.exe inside vault/quota critical sections, so 4+ competing
+  // processes can exceed 5s under load; keep explicit options.timeoutMs honored verbatim.
+  const timeoutMs = options.timeoutMs ?? 15_000;
   const staleMs = options.staleMs ?? 15_000;
   const strictPermissions = Boolean(options.strictPermissions);
   const dir = path.dirname(lockPath);
