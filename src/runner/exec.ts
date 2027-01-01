@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { HANDLE_PREFIX } from "../paths.js";
 import type { KeyweirVault } from "../vault/store.js";
@@ -11,6 +11,47 @@ import {
 } from "../proxy/policy.js";
 import { StreamingScrubber, matchesKnownSecretPattern } from "../security/scrub.js";
 import type { SecretEntry } from "../types.js";
+
+function killProcessTree(child: ChildProcess, onDone: () => void): void {
+  const pid = child.pid;
+  if (!pid) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    onDone();
+    return;
+  }
+  if (process.platform === "win32") {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+    const taskkillPath = path.join(sysRoot, "System32", "taskkill.exe");
+    execFile(
+      taskkillPath,
+      ["/PID", String(pid), "/T", "/F"],
+      { windowsHide: true, timeout: 5000 },
+      () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore if process already exited
+        }
+        onDone();
+      }
+    );
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore if process already exited
+    }
+  }
+  onDone();
+}
 
 /** Default per-stream (stdout / stderr) in-memory capture ceiling for `runWithVault()` (1 MiB). */
 export const DEFAULT_MAX_OUTPUT_BYTES = 1 * 1024 * 1024;
@@ -388,11 +429,13 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
         cwd: opts.cwd ?? process.cwd(),
         env: childEnv,
         shell: false,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
 
       let finished = false;
+      let timedOut = false;
       let timer: NodeJS.Timeout | undefined;
       const settleReject = (err: Error) => {
         if (finished) return;
@@ -409,8 +452,11 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
 
       if (opts.timeoutMs && opts.timeoutMs > 0) {
         timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          settleReject(new Error(`Command timed out after ${opts.timeoutMs}ms.`));
+          timedOut = true;
+          // Terminate full process tree (Windows taskkill /T /F; POSIX process group kill — EXT-1d).
+          killProcessTree(child, () => {
+            settleReject(new Error(`Command timed out after ${opts.timeoutMs}ms.`));
+          });
         }, opts.timeoutMs);
       }
 
@@ -447,7 +493,9 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
           stderrCapture.append(tailErr);
           opts.stderr?.write(tailErr);
         }
-        settleResolve(code ?? 1);
+        if (!timedOut) {
+          settleResolve(code ?? 1);
+        }
       });
     });
 
