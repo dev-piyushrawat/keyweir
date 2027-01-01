@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { getAuditKeyPath } from "../paths.js";
 import type { AuditEvent } from "../types.js";
-import { atomicWriteFile, tightenPermissions } from "./crypto.js";
+import { atomicWriteFile } from "./crypto.js";
+import { withFileLock } from "./lock.js";
 import { SecretScrubber } from "../security/scrub.js";
 
 export const GENESIS_HASH = "0".repeat(64);
@@ -19,22 +20,32 @@ export function getAnchorPath(home: string): string {
   return path.join(home, ".audit.anchor");
 }
 
+function readValidatedAuditKey(keyPath: string): Buffer {
+  const raw = fs.readFileSync(keyPath, "utf8").trim();
+  // Enforce exact 64 hex characters (32-byte HMAC-SHA256 key) — M-2.
+  if (!HEX_64_RE.test(raw)) {
+    throw new Error(
+      `Corrupted audit HMAC key at ${keyPath}: expected 64 hex characters (32 bytes).`
+    );
+  }
+  return Buffer.from(raw, "hex");
+}
+
 export function ensureAuditKey(home: string): Buffer {
   const keyPath = getAuditKeyPath(home);
   if (fs.existsSync(keyPath)) {
-    const raw = fs.readFileSync(keyPath, "utf8").trim();
-    // Enforce exact 64 hex characters (32-byte HMAC-SHA256 key) — M-2.
-    if (!HEX_64_RE.test(raw)) {
-      throw new Error(
-        `Corrupted audit HMAC key at ${keyPath}: expected 64 hex characters (32 bytes).`
-      );
-    }
-    return Buffer.from(raw, "hex");
+    return readValidatedAuditKey(keyPath);
   }
-  const key = crypto.randomBytes(32);
-  atomicWriteFile(keyPath, key.toString("hex"));
-  tightenPermissions(keyPath, false);
-  return key;
+  // Serialize initial .audit.key creation across processes so concurrent startups
+  // never generate distinct keys or collide on Windows NTFS rename.
+  return withFileLock(`${keyPath}.lock`, () => {
+    if (fs.existsSync(keyPath)) {
+      return readValidatedAuditKey(keyPath);
+    }
+    const key = crypto.randomBytes(32);
+    atomicWriteFile(keyPath, key.toString("hex"));
+    return key;
+  });
 }
 
 export function computeEventHash(key: Buffer, payloadWithoutHash: Omit<AuditEvent, "hash">): string {
