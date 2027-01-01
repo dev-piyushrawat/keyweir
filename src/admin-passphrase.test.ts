@@ -86,17 +86,45 @@ describe("Task 2: Passphrase protection for widening actions", () => {
       vault.rotateMasterPassphrase("new-passphrase-123456", false, TEST_PASS);
       assert.equal(vault.verifyPassphrase("new-passphrase-123456"), true);
 
-      // syncClientConfig migration writing secrets must fail without adminPassphrase.
+      // syncClientConfig migration writing secrets must fail without adminPassphrase (even with a covering grant).
       const cfg = path.join(dir, "claude.json");
       fs.writeFileSync(cfg, JSON.stringify({
         mcpServers: {
           s: { command: "node", args: [], env: { OPENAI_API_KEY: synthKey("T2Sync") } },
         },
       }));
-      assert.throws(
-        () => syncClientConfig({ clientLabel: "Test", configPath: cfg, serverKey: "mcpServers", vault, migratePlaintext: true, keyweirHome: dir }),
-        /passphrase/i
-      );
+      const origGetGrant = vault.getGrant.bind(vault);
+      vault.getGrant = (name: string) =>
+        name === "t2-sync-grant"
+          ? {
+              id: "gr_t2_sync",
+              name: "t2-sync-grant",
+              tokenHash: "0".repeat(64),
+              tokenHint: "kw_ag_t2",
+              allowedSecrets: ["s_openai"],
+              allowedHosts: [],
+              allowedMethods: ["GET", "POST"],
+              maxRequestsPerMinute: 60,
+              maxRequestsTotal: 0,
+              unlimitedRequests: true,
+              maxBudgetUsd: 0,
+              unlimitedBudget: true,
+              expiresAt: null,
+              revoked: false,
+              requestsUsed: 0,
+              spendUsd: 0,
+              createdAt: new Date().toISOString(),
+              lastUsedAt: null,
+            }
+          : origGetGrant(name);
+      try {
+        assert.throws(
+          () => syncClientConfig({ clientLabel: "Test", configPath: cfg, serverKey: "mcpServers", vault, migratePlaintext: true, grantName: "t2-sync-grant", keyweirHome: dir }),
+          /passphrase/i
+        );
+      } finally {
+        vault.getGrant = origGetGrant;
+      }
     } finally {
       if (prevMaster === undefined) delete process.env.KEYWEIR_MASTER_KEY;
       else process.env.KEYWEIR_MASTER_KEY = prevMaster;

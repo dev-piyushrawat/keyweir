@@ -511,16 +511,47 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
       );
       // Pre-seed baseHandle "helper_openai" with keyA so keyC collides.
       vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" }, TEST_PASS);
+      const expectedRenamed = `helper_openai_${secretFingerprint(keyC).slice(0, 6)}`;
+      const origGetGrant = vault.getGrant.bind(vault);
+      vault.getGrant = (name: string) =>
+        name === "nl9-grant"
+          ? {
+              id: "gr_nl9",
+              name: "nl9-grant",
+              tokenHash: "0".repeat(64),
+              tokenHint: "kw_ag_nl9",
+              allowedSecrets: [expectedRenamed],
+              allowedHosts: [],
+              allowedMethods: ["GET", "POST"],
+              maxRequestsPerMinute: 60,
+              maxRequestsTotal: 0,
+              unlimitedRequests: true,
+              maxBudgetUsd: 0,
+              unlimitedBudget: true,
+              expiresAt: null,
+              revoked: false,
+              requestsUsed: 0,
+              spendUsd: 0,
+              createdAt: new Date().toISOString(),
+              lastUsedAt: null,
+            }
+          : origGetGrant(name);
 
-      const syncRes = syncClientConfig({
-        clientLabel: "TestClient",
-        configPath: cfgPath,
-        serverKey: "mcpServers",
-        vault,
-        adminPassphrase: TEST_PASS,
-        migratePlaintext: true,
-        keyweirHome: home,
-      });
+      let syncRes;
+      try {
+        syncRes = syncClientConfig({
+          clientLabel: "TestClient",
+          configPath: cfgPath,
+          serverKey: "mcpServers",
+          vault,
+          adminPassphrase: TEST_PASS,
+          migratePlaintext: true,
+          grantName: "nl9-grant",
+          keyweirHome: home,
+        });
+      } finally {
+        vault.getGrant = origGetGrant;
+      }
       assert.equal(syncRes.migratedSecrets.length, 1);
       assert.equal(vault.getSecret("helper_openai")?.value, keyA, "sync must preserve existing secret");
       const migratedHandle = syncRes.migratedSecrets[0]!.handle;
