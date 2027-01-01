@@ -25,7 +25,7 @@ function dpapiProtect(plaintext: string): string {
     input: plaintext,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: 8000,
+    timeout: 20_000,
     windowsHide: true,
   }).trim();
 }
@@ -42,7 +42,7 @@ function dpapiUnprotect(b64: string): string {
     input: b64,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: 8000,
+    timeout: 20_000,
     windowsHide: true,
   });
 }

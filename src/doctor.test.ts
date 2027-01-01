@@ -57,7 +57,20 @@ describe("Task 3: doctor command and separate-user proxy isolation", () => {
       assert.equal(envReport.checks.find((c) => c.id === "env-master-key")?.status, "warn");
 
       // 3. Trusted-device key (.device.key) enabled -> warning!
-      saveDeviceKey(TEST_PASS, dir);
+      try {
+        saveDeviceKey(TEST_PASS, dir);
+      } catch (err) {
+        // Headless Linux CI lacks D-Bus/secret-tool; write a non-plaintext keyring
+        // marker with mode 0600 so doctor's warn branch is still verified.
+        if (process.platform === "linux" && err instanceof Error && /No OS keyring/i.test(err.message)) {
+          fs.writeFileSync(path.join(dir, ".device.key"), "keychain:keyweir-vault-000000000000", {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+        } else {
+          throw err;
+        }
+      }
       const dkRes = spawnSync(process.execPath, [CLI_JS, "doctor", "--json"], {
         env: cleanEnv,
         encoding: "utf8",

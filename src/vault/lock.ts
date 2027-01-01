@@ -319,13 +319,15 @@ export function withFileLock<T>(
   }
 
   try {
+    fs.closeSync(fd);
+  } catch {
+    // ignore
+  }
+  fd = null;
+
+  try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
     // Ownership-safe release: verify exact (inode, token, pid) before unlinking (N-M1, FA-M2).
     try {
       const curStat = fs.statSync(lockPath, { bigint: true });

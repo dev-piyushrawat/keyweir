@@ -213,12 +213,24 @@ describe("Task 1: Safe-by-default keyweir run (proxy token mode)", () => {
     try {
       process.env.KEYWEIR_MASTER_KEY = TEST_PASS;
       const realKey = synthOpenAiKey("T1Raw");
-      const vault = KeyweirVault.init({
-        home: dir,
-        passphrase: TEST_PASS,
-        scryptParams: FAST_SCRYPT,
-        trustDevice: true,
-      });
+      // Headless Linux CI has no secret-tool/D-Bus keyring; opt into a plaintext test
+      // .device.key only during vault init on Linux so Windows DPAPI & macOS Keychain stay real.
+      const prevAllowPlain = process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+      if (process.platform === "linux") {
+        process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = "1";
+      }
+      let vault: KeyweirVault;
+      try {
+        vault = KeyweirVault.init({
+          home: dir,
+          passphrase: TEST_PASS,
+          scryptParams: FAST_SCRYPT,
+          trustDevice: true,
+        });
+      } finally {
+        if (prevAllowPlain === undefined) delete process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+        else process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = prevAllowPlain;
+      }
       const audit = new AuditLogger(dir);
       vault.setSecret({ name: "openai", value: realKey }, TEST_PASS);
       vault.createGrant({ name: "raw-g", allowedSecrets: ["openai"] }, TEST_PASS);

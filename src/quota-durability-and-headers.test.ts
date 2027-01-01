@@ -987,7 +987,7 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       });
       assert.equal(walkReport.skippedOversized, 1);
       assert.equal(walkReport.findings.length, 1);
-      assert.equal(walkReport.findings[0]!.file, smallPath);
+      assert.equal(walkReport.findings[0]!.file, fs.realpathSync(smallPath));
 
       // 2) Direct single-file oversized target MUST also be skipped and counted.
       const hugeFile = path.join(ws, "huge.txt");

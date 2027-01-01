@@ -31,12 +31,24 @@ describe("Task 2: Passphrase protection for widening actions", () => {
     const prevMaster = process.env.KEYWEIR_MASTER_KEY;
     try {
       process.env.KEYWEIR_MASTER_KEY = TEST_PASS;
-      const vault = KeyweirVault.init({
-        home: dir,
-        passphrase: TEST_PASS,
-        scryptParams: FAST_SCRYPT,
-        trustDevice: true,
-      });
+      // Headless Linux CI has no secret-tool/D-Bus keyring; opt into a plaintext test
+      // .device.key only during vault init on Linux so Windows DPAPI & macOS Keychain stay real.
+      const prevAllowPlain = process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+      if (process.platform === "linux") {
+        process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = "1";
+      }
+      let vault: KeyweirVault;
+      try {
+        vault = KeyweirVault.init({
+          home: dir,
+          passphrase: TEST_PASS,
+          scryptParams: FAST_SCRYPT,
+          trustDevice: true,
+        });
+      } finally {
+        if (prevAllowPlain === undefined) delete process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+        else process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = prevAllowPlain;
+      }
 
       // Every widening/destructive method must fail without the explicit valid passphrase.
       assert.throws(() => (vault as unknown as { setSecret: (o: unknown) => void }).setSecret({ name: "openai", value: synthKey("T2a") }), /passphrase/i);
@@ -95,12 +107,24 @@ describe("Task 2: Passphrase protection for widening actions", () => {
   it("CLI rejects widening commands without interactive TTY passphrase even with KEYWEIR_MASTER_KEY and .device.key", () => {
     const dir = makeTempDir("kw-t2-cli-");
     try {
-      const vault = KeyweirVault.init({
-        home: dir,
-        passphrase: TEST_PASS,
-        scryptParams: FAST_SCRYPT,
-        trustDevice: true,
-      });
+      // Headless Linux CI has no secret-tool/D-Bus keyring; opt into a plaintext test
+      // .device.key only during vault init on Linux so Windows DPAPI & macOS Keychain stay real.
+      const prevAllowPlain = process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+      if (process.platform === "linux") {
+        process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = "1";
+      }
+      let vault: KeyweirVault;
+      try {
+        vault = KeyweirVault.init({
+          home: dir,
+          passphrase: TEST_PASS,
+          scryptParams: FAST_SCRYPT,
+          trustDevice: true,
+        });
+      } finally {
+        if (prevAllowPlain === undefined) delete process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY;
+        else process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY = prevAllowPlain;
+      }
       vault.setSecret({ name: "openai", value: synthKey("T2Cli") }, TEST_PASS);
       vault.createGrant({ name: "g-cli", allowedSecrets: ["openai"] }, TEST_PASS);
 
