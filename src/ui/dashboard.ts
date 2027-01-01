@@ -167,6 +167,8 @@ export function renderDashboardHtml(nonce = ""): string {
     opacity: 0; pointer-events: none; transition: opacity .2s ease; z-index: 99;
   }
   .toast.show { opacity: 1; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; z-index: 120; }
+  .modal-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; }
   .empty { color: var(--muted); padding: 26px 10px; text-align: center; font-size: 13px; }
   .lock-screen {
     max-width: 460px; margin: 14vh auto; text-align: center;
@@ -372,6 +374,17 @@ OPENAI_API_KEY=kw_ag_YOUR_SCOPED_GRANT</div>
   </section>
 </div>
 
+<div id="adminPassModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="adminPassTitle">
+  <div class="modal-card">
+    <h3 id="adminPassTitle" class="mt-0">Confirm Vault Passphrase</h3>
+    <p id="adminPassDesc" class="muted-sm">Enter your master passphrase to authorize this action. It is never stored in the browser.</p>
+    <input id="adminPassInput" type="password" placeholder="Master passphrase" class="w-full my-12" autocomplete="off" />
+    <div class="flex-row">
+      <button id="adminPassConfirmBtn" class="btn btn-primary" type="button">Authorize</button>
+      <button id="adminPassCancelBtn" class="btn" type="button">Cancel</button>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast"></div>
 
 <script${nonceAttr}>
@@ -648,9 +661,45 @@ function renderClients() {
     '</tr>').join("") + '</tbody></table>';
 }
 
+function askAdminPassphrase(actionLabel) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("adminPassModal");
+    const desc = document.getElementById("adminPassDesc");
+    const input = document.getElementById("adminPassInput");
+    const okBtn = document.getElementById("adminPassConfirmBtn");
+    const cancelBtn = document.getElementById("adminPassCancelBtn");
+    desc.textContent = "Enter your master passphrase to " + actionLabel + ". It is sent once and never stored.";
+    input.value = "";
+    showEl(modal);
+    input.focus();
+    const finish = (val) => {
+      okBtn.removeEventListener("click", handleOk);
+      cancelBtn.removeEventListener("click", handleCancel);
+      input.removeEventListener("keydown", handleKey);
+      input.value = "";
+      hideEl(modal);
+      resolve(val);
+    };
+    const handleOk = () => finish(input.value || null);
+    const handleCancel = () => finish(null);
+    const handleKey = (ev) => {
+      if (ev.key === "Enter") handleOk();
+      else if (ev.key === "Escape") handleCancel();
+    };
+    okBtn.addEventListener("click", handleOk);
+    cancelBtn.addEventListener("click", handleCancel);
+    input.addEventListener("keydown", handleKey);
+  });
+}
+
 async function toggleKillSwitch() {
   const next = !state.settings?.killSwitch;
-  await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ enabled: next }) });
+  let adminPassphrase;
+  if (!next) {
+    adminPassphrase = await askAdminPassphrase("resume traffic after halt");
+    if (!adminPassphrase) return;
+  }
+  await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ enabled: next, ...(adminPassphrase ? { adminPassphrase } : {}) }) });
   toast(next ? "Emergency halt activated" : "Proxy traffic resumed");
   refreshAll();
 }
@@ -661,14 +710,18 @@ async function addSecret() {
   const provider = document.getElementById("secProvider").value;
   const allowedHosts = document.getElementById("secHosts").value.split(",").map(s => s.trim()).filter(Boolean);
   if (!name || !value) return toast("Handle name and secret value are required.");
-  await api("/api/secrets", { method: "POST", body: JSON.stringify({ name, value, provider, allowedHosts }) });
+  const adminPassphrase = await askAdminPassphrase("add or overwrite kwref://" + name);
+  if (!adminPassphrase) return;
+  await api("/api/secrets", { method: "POST", body: JSON.stringify({ name, value, provider, allowedHosts, adminPassphrase }) });
   document.getElementById("secValue").value = "";
   toast("Encrypted & sealed kwref://" + name);
   refreshAll();
 }
 
 async function deleteSecret(name) {
-  await api("/api/secrets/" + encodeURIComponent(name), { method: "DELETE" });
+  const adminPassphrase = await askAdminPassphrase("remove kwref://" + name);
+  if (!adminPassphrase) return;
+  await api("/api/secrets/" + encodeURIComponent(name), { method: "DELETE", headers: { "x-keyweir-admin-passphrase": adminPassphrase } });
   toast("Deleted " + name);
   refreshAll();
 }
@@ -684,9 +737,11 @@ async function createGrant() {
   const maxBudgetUsd = budgetRaw === "" ? "unlimited" : Number(budgetRaw);
   const ttlSeconds = ttlRaw === "" ? null : Number(ttlRaw) * 3600;
   if (!name || !allowedSecrets.length) return toast("Enter a name and select at least one secret.");
+  const adminPassphrase = await askAdminPassphrase("create grant " + name);
+  if (!adminPassphrase) return;
   const res = await api("/api/grants", {
     method: "POST",
-    body: JSON.stringify({ name, allowedSecrets, allowedHosts, maxRequestsPerMinute, maxBudgetUsd, ttlSeconds })
+    body: JSON.stringify({ name, allowedSecrets, allowedHosts, maxRequestsPerMinute, maxBudgetUsd, ttlSeconds, adminPassphrase })
   });
   const box = document.getElementById("grantTokenBox");
   showEl(box);
@@ -704,7 +759,9 @@ async function revokeGrant(id) {
 }
 
 async function deleteGrant(id) {
-  await api("/api/grants/" + encodeURIComponent(id), { method: "DELETE" });
+  const adminPassphrase = await askAdminPassphrase("delete grant " + id);
+  if (!adminPassphrase) return;
+  await api("/api/grants/" + encodeURIComponent(id), { method: "DELETE", headers: { "x-keyweir-admin-passphrase": adminPassphrase } });
   toast("Grant removed");
   refreshAll();
 }
@@ -742,7 +799,9 @@ async function syncClient(id) {
   const preview = await api("/api/sync", { method: "POST", body: JSON.stringify({ clientId: id, migratePlaintext: true, dryRun: true }) });
   const msg = "Sync " + preview.client + "?\\nThis will register Keyweir MCP and migrate " + preview.migratedSecrets.length + " plaintext key(s) into the encrypted vault (encrypted backup saved).";
   if (!confirm(msg)) return;
-  const res = await api("/api/sync", { method: "POST", body: JSON.stringify({ clientId: id, migratePlaintext: true }) });
+  const adminPassphrase = await askAdminPassphrase("migrate plaintext keys from " + preview.client);
+  if (!adminPassphrase) return;
+  const res = await api("/api/sync", { method: "POST", body: JSON.stringify({ clientId: id, migratePlaintext: true, adminPassphrase }) });
   toast("Synced " + res.client + " (" + res.migratedSecrets.length + " migrated)");
   refreshAll();
 }

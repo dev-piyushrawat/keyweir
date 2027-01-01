@@ -88,14 +88,14 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
         name: "openai",
         value: ["sk", "proj", "FAM1_DURABLE_TEST_001122334455"].join("-"),
         allowedHosts: ["api.openai.com"],
-      });
+      }, TEST_PASS);
       const { grant } = vault.createGrant({
         name: "durable-bot",
         allowedSecrets: ["openai"],
         allowedHosts: ["api.openai.com"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 1.0,
-      });
+      }, TEST_PASS);
 
       const quotaPath = path.join(dir, "quotas.json");
       const ratePath = path.join(dir, "ratelimit.json");
@@ -290,21 +290,21 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       name: "openai",
       value: secretVal,
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "billing-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 20,
       maxBudgetUsd: 5.0,
-    });
+    }, TEST_PASS);
     const deadGrant = vault.createGrant({
       name: "dead-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 5,
       maxBudgetUsd: 5.0,
-    });
+    }, TEST_PASS);
 
     const proxy = new KeyweirProxyServer({
       vault,
@@ -484,21 +484,21 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       name: "temp_secret",
       value: ["sk", "proj", "FAM5_TEMP_SECRET_9z8y7x6w5v4u"].join("-"),
       allowedHosts: ["api.openai.com"],
-    });
+    }, TEST_PASS);
     const gReq = vault.createGrant({
       name: "cmd-req-cap",
       allowedSecrets: ["temp_secret"],
       allowedHosts: ["api.openai.com"],
       maxRequestsTotal: 1,
       maxBudgetUsd: 1.0,
-    });
+    }, TEST_PASS);
     const gZeroBudget = vault.createGrant({
       name: "cmd-zero-budget",
       allowedSecrets: ["temp_secret"],
       allowedHosts: ["api.openai.com"],
       maxRequestsTotal: 5,
       maxBudgetUsd: 0,
-    });
+    }, TEST_PASS);
     const gRevoked = vault.createGrant({
       name: "cmd-revoked",
       allowedSecrets: ["temp_secret"],
@@ -506,7 +506,7 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       maxRequestsTotal: 5,
       maxBudgetUsd: 1.0,
       ttlSeconds: 60,
-    });
+    }, TEST_PASS);
     const gRpm = vault.createGrant({
       name: "cmd-rpm",
       allowedSecrets: ["temp_secret"],
@@ -514,14 +514,14 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       maxRequestsTotal: 10,
       maxRequestsPerMinute: 1,
       maxBudgetUsd: 1.0,
-    });
+    }, TEST_PASS);
     const gFail = vault.createGrant({
       name: "cmd-fail-settle",
       allowedSecrets: ["temp_secret"],
       allowedHosts: ["api.openai.com"],
       maxRequestsTotal: 1,
       maxBudgetUsd: 1.0,
-    });
+    }, TEST_PASS);
     const gExpired = vault.createGrant({
       name: "cmd-expired",
       allowedSecrets: ["temp_secret"],
@@ -529,8 +529,8 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       maxRequestsTotal: 5,
       maxBudgetUsd: 1.0,
       ttlSeconds: 60,
-    });
-    vault.deleteSecret("temp_secret");
+    }, TEST_PASS);
+    vault.deleteSecret("temp_secret", TEST_PASS);
     assert.deepEqual(vault.getGrant(gReq.grant.id)!.allowedSecrets, []);
 
     const runner = new BridgeRunner({
@@ -715,14 +715,14 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       name: "openai",
       value: ["sk", "proj", "FAM48_HEADER_SECRET_0011223344"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "hdr-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 20,
       maxBudgetUsd: 5.0,
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,
@@ -1158,14 +1158,14 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       name: "openai",
       value: ["sk", "proj", "RELBLOCK_9z8y7x6w5v4u3t2s"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "rel-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 20,
       maxBudgetUsd: 5.0,
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,
@@ -1389,14 +1389,14 @@ describe("Phase 2 Security Remediations: FA-M1, FA-M3, FA-M4, FA-M5, FA-M6, FA-M
       name: "openai",
       value: ["sk", "proj", "FAM1DISP_9q8w7e6r5t4y3u2i"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "disp-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 50,
       maxBudgetUsd: 50.0,
-    });
+    }, TEST_PASS);
     const qPath = path.join(dir, "quotas.json");
     const rPath = path.join(dir, "ratelimit.json");
     const ledger = new QuotaLedger(qPath);

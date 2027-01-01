@@ -68,8 +68,8 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
       });
       const openaiVal = ["sk", "proj", "H6_BRIDGE_OPENAI_1234567890abcdef"].join("-");
       const stripeVal = ["sk", "test", "H6_STRIPE_NO_HOSTS_1234567890abcdef"].join("_");
-      vault.setSecret({ name: "openai", value: openaiVal, allowedHosts: ["127.0.0.1"] });
-      vault.setSecret({ name: "stripe", value: stripeVal, provider: "custom", allowedHosts: [] });
+      vault.setSecret({ name: "openai", value: openaiVal, allowedHosts: ["127.0.0.1"] }, "test-master-pass-123");
+      vault.setSecret({ name: "stripe", value: stripeVal, provider: "custom", allowedHosts: [] }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const bridge = new BridgeRunner(
@@ -114,7 +114,7 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
         maxBudgetUsd: 0.25,
-      });
+      }, "test-master-pass-123");
       const wrongSec = await bridge.execute({
         toolName: "call_stripe",
         args: {},
@@ -157,7 +157,7 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
         maxBudgetUsd: 0.25,
-      });
+      }, "test-master-pass-123");
       const mcp = new KeyweirMcpServer({
         vault,
         audit,
@@ -188,7 +188,7 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
         ttlSeconds: 1,
-      });
+      }, "test-master-pass-123");
       await new Promise((r) => setTimeout(r, 1100));
       const expRes = await bridge.execute({
         toolName: "call_openai",
@@ -235,14 +235,14 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
       name: "openai",
       value: ["sk", "proj", "H7_CONCURRENT_TEST_00112233445566"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, "test-master-pass-123");
     const { grant, rawToken } = vault.createGrant({
       name: "cap-one",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 1,
       maxRequestsPerMinute: 100,
-    });
+    }, "test-master-pass-123");
     const audit = new AuditLogger(dir);
     const proxy = new KeyweirProxyServer({
       vault,
@@ -273,7 +273,7 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
         name: "big-sse",
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
-      });
+      }, "test-master-pass-123");
       const bigRes = await fetch(`${started.url}/v1/proxy/openai/big-sse`, {
         headers: { authorization: `Bearer ${tBig}` },
       });
@@ -365,6 +365,7 @@ describe("Phase 3 Security Regressions: H-5, H-6, H-7, H-8 & H-9", () => {
         configPath: cfgPath,
         serverKey: "mcpServers",
         vault,
+        adminPassphrase: "H9_Master_Pass_Example!",
         migratePlaintext: true,
         keyweirHome: dir,
       });

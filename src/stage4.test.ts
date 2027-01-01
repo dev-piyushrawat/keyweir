@@ -21,7 +21,7 @@ describe("Stage 4: Secure Local Web Dashboard UI", () => {
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const secretVal = ["sk", "ant", "UI_SECRET_NEVER_LEAK_777888999000abcdef"].join("-");
-      vault.setSecret({ name: "anthropic", value: secretVal });
+      vault.setSecret({ name: "anthropic", value: secretVal }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const ui = new KeyweirUiServer({ vault, audit, port: 0 });

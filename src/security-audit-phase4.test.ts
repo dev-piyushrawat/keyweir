@@ -249,7 +249,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "meshy", value: synthOpenAiKey("HdrTest"), allowedHosts: ["127.0.0.1"] });
+      vault.setSecret({ name: "meshy", value: synthOpenAiKey("HdrTest"), allowedHosts: ["127.0.0.1"] }, TEST_PASS);
       const localManifest = {
         ...manifest,
         tools: [
@@ -438,6 +438,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
         configPath: migrateCfg,
         serverKey: "mcpServers",
         vault,
+        adminPassphrase: TEST_PASS,
         migratePlaintext: true,
         grantName: "cursor-agent",
         keyweirHome: dir,
@@ -493,6 +494,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
               configPath: failCfg,
               serverKey: "mcpServers",
               vault,
+              adminPassphrase: TEST_PASS,
               migratePlaintext: true,
               keyweirHome: dir,
             }),

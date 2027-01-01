@@ -30,8 +30,8 @@ describe("Phase 1 Security Regressions: C-1 & C-2", () => {
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const openaiVal = ["sk", "proj", "C1_ALLOWED_OPENAI_9988776655443322"].join("-");
-      vault.setSecret({ name: "openai", value: openaiVal });
-      vault.createGrant({ name: "limited", allowedSecrets: ["openai"] });
+      vault.setSecret({ name: "openai", value: openaiVal }, process.env.KEYWEIR_MASTER_KEY);
+      vault.createGrant({ name: "limited", allowedSecrets: ["openai"] }, process.env.KEYWEIR_MASTER_KEY);
       const audit = new AuditLogger(dir);
 
       const res = await runWithVault({
@@ -102,12 +102,12 @@ describe("Phase 1 Security Regressions: C-1 & C-2", () => {
         name: "openai",
         value: apiVal,
         allowedHosts: ["127.0.0.1"],
-      });
+      }, "test-master-pass-123");
       const { grant, rawToken } = vaultA.createGrant({
         name: "worker",
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
-      });
+      }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const proxy = new KeyweirProxyServer({
@@ -146,7 +146,7 @@ describe("Phase 1 Security Regressions: C-1 & C-2", () => {
           name: "worker-2",
           allowedSecrets: ["openai"],
           allowedHosts: ["127.0.0.1"],
-        });
+        }, "test-master-pass-123");
         const ok2 = await fetch(`${started.url}/v1/proxy/openai/v1/test`, {
           headers: { authorization: `Bearer ${token2}` },
         });

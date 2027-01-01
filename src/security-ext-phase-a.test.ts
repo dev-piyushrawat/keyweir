@@ -77,8 +77,8 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
       const grant = vault.createGrant({
         name: "ext6-g",
-        allowedSecrets: [vault.setSecret({ name: "dummy", value: synthOpenAiKey("Ext6D") }).name],
-      });
+        allowedSecrets: [vault.setSecret({ name: "dummy", value: synthOpenAiKey("Ext6D") }, TEST_PASS).name],
+      }, TEST_PASS);
       const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
       const cliRes = spawnSync(
         process.execPath,
@@ -100,7 +100,7 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
       const sk = synthOpenAiKey("Ext7");
       const gkey = synthGoogleKey("Ext7");
       const customSecret = "CustomNonPatternVaultToken_987654321!";
-      vault.setSecret({ name: "custom_tok", value: customSecret });
+      vault.setSecret({ name: "custom_tok", value: customSecret }, TEST_PASS);
 
       assert.equal(matchesKnownSecretPattern(sk), true);
       assert.equal(matchesKnownSecretPattern(gkey), true);

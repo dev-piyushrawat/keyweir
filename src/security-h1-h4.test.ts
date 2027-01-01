@@ -156,12 +156,12 @@ describe("Phase 2 Security Regressions: H-1, H-2, H-3 & H-4", () => {
       passphrase: "test-master-pass-123",
       scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
     });
-    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] });
+    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] }, "test-master-pass-123");
     const { rawToken } = vault.createGrant({
       name: "tester",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
-    });
+    }, "test-master-pass-123");
     const audit = new AuditLogger(dir);
     const proxy = new KeyweirProxyServer({
       vault,

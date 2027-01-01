@@ -708,7 +708,10 @@ export class KeyweirVault {
     return { ...this.data.settings };
   }
 
-  setKillSwitch(enabled: boolean, reason?: string): VaultData["settings"] {
+  setKillSwitch(enabled: boolean, reason?: string, adminPassphrase?: string): VaultData["settings"] {
+    if (!enabled) {
+      this.assertAdminPassphrase(adminPassphrase, "resuming after halt");
+    }
     return this.mutateLocked(() => {
       this.data.settings.killSwitch = enabled;
       if (enabled) {
@@ -722,7 +725,8 @@ export class KeyweirVault {
     });
   }
 
-  setSecret(opts: AddSecretOptions): MaskedSecret {
+  setSecret(opts: AddSecretOptions, adminPassphrase: string): MaskedSecret {
+    this.assertAdminPassphrase(adminPassphrase, "adding or overwriting a secret");
     const name = normalizeHandleName(opts.name);
     if (!opts.value || opts.value.length === 0) {
       throw new Error("Secret value cannot be empty.");
@@ -782,7 +786,8 @@ export class KeyweirVault {
       .map(toMaskedSecret);
   }
 
-  deleteSecret(name: string): boolean {
+  deleteSecret(name: string, adminPassphrase: string): boolean {
+    this.assertAdminPassphrase(adminPassphrase, "removing a secret");
     const normalized = normalizeHandleName(name);
     return this.mutateLocked(() => {
       if (!Object.hasOwn(this.data.secrets, normalized)) return false;
@@ -795,7 +800,8 @@ export class KeyweirVault {
     });
   }
 
-  createGrant(opts: CreateGrantOptions): { grant: AgentGrant; rawToken: string } {
+  createGrant(opts: CreateGrantOptions, adminPassphrase: string): { grant: AgentGrant; rawToken: string } {
+    this.assertAdminPassphrase(adminPassphrase, "creating a grant");
     const cleanName = opts.name.trim();
     if (!cleanName) throw new Error("Grant name is required.");
     const allowedSecrets = [...new Set(opts.allowedSecrets.map((s) => normalizeHandleName(s)))];
@@ -1127,7 +1133,8 @@ export class KeyweirVault {
     });
   }
 
-  deleteGrant(idOrName: string): boolean {
+  deleteGrant(idOrName: string, adminPassphrase: string): boolean {
+    this.assertAdminPassphrase(adminPassphrase, "deleting a grant");
     return this.mutateLocked(() => {
       const direct = Object.hasOwn(this.data.grants, idOrName)
         ? this.data.grants[idOrName]
@@ -1146,7 +1153,12 @@ export class KeyweirVault {
   /**
    * Rotates master passphrase in-place while preserving all secrets, grants, and settings.
    */
-  rotateMasterPassphrase(newPassphrase: string, trustDevice = false): void {
+  rotateMasterPassphrase(
+    newPassphrase: string,
+    trustDevice = false,
+    currentPassphrase?: string
+  ): void {
+    this.assertAdminPassphrase(currentPassphrase, "rotating the master passphrase");
     if (!newPassphrase || newPassphrase.length < MIN_PASSPHRASE_LENGTH) {
       throw new Error(
         `New passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters long.`

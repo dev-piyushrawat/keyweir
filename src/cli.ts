@@ -491,7 +491,9 @@ async function main(): Promise<void> {
     case "set": {
       const handle = positionals[0];
       if (!handle) throw new Error("Usage: keyweir set <handle> [--value-stdin]");
-      const vault = await openVaultInteractive();
+      const adminPass = await promptAdminPassphrase("adding or overwriting a secret");
+      const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+      activeSecretsProvider = () => vault.getAllSecretsInternal();
       let val: string;
       if (flags["value-stdin"]) {
         val = fs.readFileSync(0, "utf8").replace(/\r?\n$/, "");
@@ -505,13 +507,16 @@ async function main(): Promise<void> {
         val = await promptLine(`Value for kwref://${handle}: `, true);
       }
       const allowedHosts = parseCommaListFlag(flags.hosts, "hosts");
-      const masked = vault.setSecret({
-        name: handle,
-        value: val,
-        provider: typeof flags.provider === "string" ? flags.provider : undefined,
-        allowedHosts,
-        note: typeof flags.note === "string" ? flags.note : undefined,
-      });
+      const masked = vault.setSecret(
+        {
+          name: handle,
+          value: val,
+          provider: typeof flags.provider === "string" ? flags.provider : undefined,
+          allowedHosts,
+          note: typeof flags.note === "string" ? flags.note : undefined,
+        },
+        adminPass
+      );
       audit.log({ kind: "vault_op", secretName: masked.name, detail: `Set kwref://${masked.name}` });
       console.log(
         `Sealed kwref://${masked.name} (${masked.provider}, fingerprint ${masked.fingerprint}, hosts: ${masked.allowedHosts.join(", ") || "none"})`
@@ -541,8 +546,10 @@ async function main(): Promise<void> {
     case "rm": {
       const handle = positionals[0];
       if (!handle) throw new Error("Usage: keyweir rm <handle>");
-      const vault = await openVaultInteractive();
-      const ok = vault.deleteSecret(handle);
+      const adminPass = await promptAdminPassphrase("removing a secret");
+      const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+      activeSecretsProvider = () => vault.getAllSecretsInternal();
+      const ok = vault.deleteSecret(handle, adminPass);
       if (!ok) throw new Error(`Secret handle "${handle}" not found.`);
       audit.log({ kind: "vault_op", secretName: handle, detail: `Removed kwref://${handle}` });
       console.log(`Removed kwref://${handle}`);
@@ -556,7 +563,9 @@ async function main(): Promise<void> {
       audit.log({ kind: "scan", detail: `${targetDir} (${report.findings.length} findings)` });
 
       if (flags.migrate) {
-        const vault = await openVaultInteractive();
+        const adminPass = await promptAdminPassphrase("migrating discovered secrets into the vault");
+        const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+        activeSecretsProvider = () => vault.getAllSecretsInternal();
         let migrated = 0;
         let skippedDuplicates = 0;
         let renamedCollisions = 0;
@@ -581,12 +590,15 @@ async function main(): Promise<void> {
             renamedCollisions++;
           }
           const finalHandle = resolved.handle;
-          vault.setSecret({
-            name: finalHandle,
-            value: hit.rawValue,
-            provider: hit.provider,
-            note: `Imported from ${hit.file}:${hit.line}`,
-          });
+          vault.setSecret(
+            {
+              name: finalHandle,
+              value: hit.rawValue,
+              provider: hit.provider,
+              note: `Imported from ${hit.file}:${hit.line}`,
+            },
+            adminPass
+          );
           existingByName.set(finalHandle, fp);
           migrated++;
         }
@@ -635,16 +647,21 @@ async function main(): Promise<void> {
         const maxRequestsTotal = parseLimitArg(flags["max-requests"], "unlimited", "max-requests", { integer: true });
         const maxBudgetUsd = parseLimitArg(flags.budget, "unlimited", "budget");
         const ttlSeconds = parseTtlSeconds(flags.ttl);
-        const vault = await openVaultInteractive();
-        const { grant, rawToken } = vault.createGrant({
-          name,
-          allowedSecrets,
-          allowedHosts,
-          maxRequestsPerMinute,
-          maxRequestsTotal,
-          maxBudgetUsd,
-          ttlSeconds,
-        });
+        const adminPass = await promptAdminPassphrase("creating a grant");
+        const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+        activeSecretsProvider = () => vault.getAllSecretsInternal();
+        const { grant, rawToken } = vault.createGrant(
+          {
+            name,
+            allowedSecrets,
+            allowedHosts,
+            maxRequestsPerMinute,
+            maxRequestsTotal,
+            maxBudgetUsd,
+            ttlSeconds,
+          },
+          adminPass
+        );
         audit.log({ kind: "grant_op", grantId: grant.id, grantName: grant.name, detail: "Created grant" });
         console.log(`Created grant "${grant.name}" (${grant.id})`);
         console.log(`Token (shown ONCE — store safely for your agent):\n${rawToken}`);
@@ -796,7 +813,13 @@ async function main(): Promise<void> {
     case "sync": {
       const dryRun = Boolean(flags["dry-run"]);
       const migrate = Boolean(flags.migrate);
-      const vault = migrate && !dryRun ? await openVaultInteractive() : undefined;
+      let adminPass: string | undefined;
+      let vault: KeyweirVault | undefined;
+      if (migrate && !dryRun) {
+        adminPass = await promptAdminPassphrase("migrating secrets into the vault");
+        vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+        activeSecretsProvider = () => vault!.getAllSecretsInternal();
+      }
       const clients = detectClients();
       const targetFilter = typeof flags.client === "string" ? flags.client.toLowerCase() : null;
       const targets = clients.filter((c) =>
@@ -812,6 +835,7 @@ async function main(): Promise<void> {
           configPath: c.configPath,
           serverKey: c.serverKey,
           vault,
+          adminPassphrase: adminPass,
           migratePlaintext: migrate,
           dryRun,
           grantName: typeof flags.grant === "string" ? flags.grant : undefined,
@@ -897,8 +921,10 @@ async function main(): Promise<void> {
     }
 
     case "resume": {
-      const vault = await openVaultInteractive();
-      vault.setKillSwitch(false);
+      const adminPass = await promptAdminPassphrase("resuming traffic after halt");
+      const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+      activeSecretsProvider = () => vault.getAllSecretsInternal();
+      vault.setKillSwitch(false, undefined, adminPass);
       audit.log({ kind: "kill_switch", detail: "Traffic resumed" });
       console.log("Keyweir traffic resumed.");
       return;

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
-import { runWithVault } from "../runner/exec.js";
+import { runScrubbedCommand, runWithVault } from "../runner/exec.js";
 import {
   DEFAULT_RESERVATION_LEASE_MS,
   QuotaLedger,
@@ -613,17 +613,29 @@ export class BridgeRunner {
             };
           }
         }
-        const res = await runWithVault({
-          vault: params.vault,
-          audit: params.audit,
-          command: executableToRun,
-          args: resolvedArgs,
-          cwd,
-          envBindings: tool.action.secretEnv,
-          grantNameOrId: params.grantNameOrId,
-          quotaReservation: cmdQuota ?? undefined,
-          timeoutMs: tool.action.timeoutMs ?? 60_000,
-        });
+        const hasSecretEnv = Boolean(tool.action.secretEnv && Object.keys(tool.action.secretEnv).length > 0);
+        const res = hasSecretEnv
+          ? await runWithVault({
+              vault: params.vault,
+              audit: params.audit,
+              command: executableToRun,
+              args: resolvedArgs,
+              cwd,
+              envBindings: tool.action.secretEnv,
+              grantNameOrId: params.grantNameOrId,
+              quotaReservation: cmdQuota ?? undefined,
+              timeoutMs: tool.action.timeoutMs ?? 60_000,
+            })
+          : await runScrubbedCommand({
+              vault: params.vault,
+              audit: params.audit,
+              command: executableToRun,
+              args: resolvedArgs,
+              cwd,
+              grantId: grant?.id,
+              grantName: grant?.name,
+              timeoutMs: tool.action.timeoutMs ?? 60_000,
+            });
         cmdCommitAttempted = true;
         cmdQuota?.commit(1, 0);
         cmdCommitted = true;

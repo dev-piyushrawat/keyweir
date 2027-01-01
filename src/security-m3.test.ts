@@ -43,8 +43,8 @@ describe("Phase 3 Medium Security Regressions: M-5, M-10 & M-11", () => {
       vault.setSecret({
         name: "openai",
         value: ["sk", "proj", "M5_UI_TEST_SECRET_1122334455667788"].join("-"),
-      });
-      vault.createGrant({ name: "ui-bot", allowedSecrets: ["openai"] });
+      }, "valid-master-pass-123");
+      vault.createGrant({ name: "ui-bot", allowedSecrets: ["openai"] }, "valid-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const ui = new KeyweirUiServer({

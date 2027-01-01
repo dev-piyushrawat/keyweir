@@ -194,7 +194,7 @@ describe("Phase 2 Medium Security Regressions: M-3 & M-4", () => {
         passphrase: "valid-master-pass-123",
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
-      vault.setSecret({ name: "meshy", value: ["msy", "M4_TEST_SECRET_VALUE_1234567890"].join("_"), allowedHosts: ["api.meshy.ai"] });
+      vault.setSecret({ name: "meshy", value: ["msy", "M4_TEST_SECRET_VALUE_1234567890"].join("_"), allowedHosts: ["api.meshy.ai"] }, "valid-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const runner = new BridgeRunner(

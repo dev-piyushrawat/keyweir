@@ -49,7 +49,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
       const secVal = synthSecret("bh1");
-      vault.setSecret({ name: "synth_api", value: secVal, allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "synth_api", value: secVal, allowedHosts: ["api.example.com"] }, TEST_PASS);
 
       // 1. One permitted execution followed by a rejected execution (maxRequestsTotal: 1).
       const gReq = vault.createGrant({
@@ -58,7 +58,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         maxRequestsTotal: 1,
         maxRequestsPerMinute: 10,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       const r1 = await runWithVault({
         vault,
         audit,
@@ -104,7 +104,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         maxRequestsTotal: 10,
         maxRequestsPerMinute: 1,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       const rpm1 = await runWithVault({
         vault,
         audit,
@@ -135,7 +135,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         allowedSecrets: ["synth_api"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 0,
-      });
+      }, TEST_PASS);
       await assert.rejects(
         () =>
           runWithVault({
@@ -153,7 +153,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         allowedSecrets: ["synth_api"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 0.5,
-      });
+      }, TEST_PASS);
       vault.recordGrantUsage(gExhausted.grant.id, 1, 0.5);
       await assert.rejects(
         () =>
@@ -173,7 +173,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         allowedSecrets: ["synth_api"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       vault.revokeGrant(gRev.grant.name);
       await assert.rejects(
         () =>
@@ -194,7 +194,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         maxRequestsTotal: 5,
         maxBudgetUsd: 1,
         ttlSeconds: 1,
-      });
+      }, TEST_PASS);
       await new Promise((r) => setTimeout(r, 1150));
       await assert.rejects(
         () =>
@@ -214,7 +214,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         allowedSecrets: ["synth_api"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       const vault2 = KeyweirVault.open({ home: dir, passphrase: TEST_PASS });
       vault2.setKillSwitch(true, "Audit halt test");
       await assert.rejects(
@@ -228,7 +228,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
           }),
         /kill switch/i
       );
-      vault2.setKillSwitch(false);
+      vault2.setKillSwitch(false, undefined, TEST_PASS);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -242,11 +242,11 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "synth_api", value: synthSecret("bh1c"), allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "synth_api", value: synthSecret("bh1c"), allowedHosts: ["api.example.com"] }, TEST_PASS);
       const ledger = new QuotaLedger(path.join(dir, "quotas.json"));
 
       // Failed subprocess (non-zero exit), ENOENT spawn error, and timeout all settle cleanly with 0 active leases.
-      const gFail = vault.createGrant({ name: "fail-settle", allowedSecrets: ["synth_api"], maxRequestsTotal: 3, maxBudgetUsd: 1 });
+      const gFail = vault.createGrant({ name: "fail-settle", allowedSecrets: ["synth_api"], maxRequestsTotal: 3, maxBudgetUsd: 1 }, TEST_PASS);
       const failRes = await runWithVault({
         vault,
         audit,
@@ -292,7 +292,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       assert.equal(ledger.getActiveTotals(gFail.grant.id).requests, 0);
 
       // In-process concurrency against maxRequestsTotal: 2 (5 simultaneous calls).
-      const gConc = vault.createGrant({ name: "conc-2", allowedSecrets: ["synth_api"], maxRequestsTotal: 2, maxRequestsPerMinute: 10, maxBudgetUsd: 1 });
+      const gConc = vault.createGrant({ name: "conc-2", allowedSecrets: ["synth_api"], maxRequestsTotal: 2, maxRequestsPerMinute: 10, maxBudgetUsd: 1 }, TEST_PASS);
       const outcomes = await Promise.allSettled(
         Array.from({ length: 5 }, () =>
           runWithVault({
@@ -312,7 +312,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       assert.equal(ledger.getActiveTotals(gConc.grant.id).requests, 0);
 
       // Cross-process concurrency via CLI against maxRequestsTotal: 1 (2 independent processes).
-      vault.createGrant({ name: "proc-race-1", allowedSecrets: ["synth_api"], maxRequestsTotal: 1, maxRequestsPerMinute: 10, maxBudgetUsd: 1 });
+      vault.createGrant({ name: "proc-race-1", allowedSecrets: ["synth_api"], maxRequestsTotal: 1, maxRequestsPerMinute: 10, maxBudgetUsd: 1 }, TEST_PASS);
       const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
       const cliOutcomes = await Promise.all([
         runCliAsync(["run", "--grant", "proc-race-1", "--", process.execPath, "-e", "setTimeout(() => process.exit(0), 100)"], env),
@@ -344,7 +344,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         maxRequestsPerMinute: "unlimited",
         maxRequestsTotal: "unlimited",
         maxBudgetUsd: "unlimited",
-      });
+      }, TEST_PASS);
       for (let i = 0; i < 3; i++) {
         const r = await runWithVault({ vault, audit, injectRaw: true, adminPassphrase: TEST_PASS, command: process.execPath, args: ["-e", "process.exit(0)"], grantNameOrId: gUnlim.grant.id });
         assert.equal(r.exitCode, 0);
@@ -352,7 +352,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       assert.equal(vault.getGrant(gUnlim.grant.id)!.requestsUsed, 3);
 
       // BridgeRunner command tool with maxRequestsTotal: 1 must NOT double-charge via runWithVault().
-      const gBridge = vault.createGrant({ name: "bridge-single", allowedSecrets: ["synth_api"], maxRequestsTotal: 1, maxBudgetUsd: 1 });
+      const gBridge = vault.createGrant({ name: "bridge-single", allowedSecrets: ["synth_api"], maxRequestsTotal: 1, maxBudgetUsd: 1 }, TEST_PASS);
       const runner = new BridgeRunner(
         {
           version: 1,
@@ -388,11 +388,11 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
     const dir = makeTempDir("keyweir-bl4-");
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
-      vault.setSecret({ name: "synth_api", value: synthSecret("bl4"), allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "synth_api", value: synthSecret("bl4"), allowedHosts: ["api.example.com"] }, TEST_PASS);
 
-      const first = vault.createGrant({ name: "DeployBot", allowedSecrets: ["synth_api"] });
-      assert.throws(() => vault.createGrant({ name: "deploybot", allowedSecrets: ["synth_api"] }), /already exists/i);
-      assert.throws(() => vault.createGrant({ name: "  DEPLOYBOT  ", allowedSecrets: ["synth_api"] }), /already exists/i);
+      const first = vault.createGrant({ name: "DeployBot", allowedSecrets: ["synth_api"] }, TEST_PASS);
+      assert.throws(() => vault.createGrant({ name: "deploybot", allowedSecrets: ["synth_api"] }, TEST_PASS), /already exists/i);
+      assert.throws(() => vault.createGrant({ name: "  DEPLOYBOT  ", allowedSecrets: ["synth_api"] }, TEST_PASS), /already exists/i);
 
       // Existing grant ID and lookup/revocation remain intact and unambiguous.
       assert.equal(vault.getGrant("deploybot")?.id, first.grant.id);
@@ -400,11 +400,24 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       assert.equal(vault.getGrant(first.grant.id)?.revoked, true);
 
       // Concurrent cross-process race creating "RaceBot" vs "racebot": exactly 1 succeeds.
-      const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
-      const race = await Promise.all([
-        runCliAsync(["grant", "create", "RaceBot", "--secrets", "synth_api"], env),
-        runCliAsync(["grant", "create", "racebot", "--secrets", "synth_api"], env),
-      ]);
+      const storeUrl = (await import("node:url")).pathToFileURL(path.resolve("dist/vault/store.js")).href;
+      const raceScript = (gName: string) =>
+        `import(${JSON.stringify(storeUrl)}).then(({ KeyweirVault }) => {` +
+        ` const v = KeyweirVault.open({ home: ${JSON.stringify(dir)}, passphrase: ${JSON.stringify(TEST_PASS)} });` +
+        ` v.createGrant({ name: ${JSON.stringify(gName)}, allowedSecrets: ["synth_api"] }, ${JSON.stringify(TEST_PASS)});` +
+        `}).catch((e) => { console.error(e.message); process.exit(1); });`;
+      const runNodeRace = (gName: string) =>
+        new Promise<{ status: number | null; stderr: string }>((resolve) => {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", raceScript(gName)], {
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          });
+          let stderr = "";
+          child.stderr.setEncoding("utf8");
+          child.stderr.on("data", (c: string) => { stderr += c; });
+          child.once("close", (code) => resolve({ status: code, stderr }));
+        });
+      const race = await Promise.all([runNodeRace("RaceBot"), runNodeRace("racebot")]);
       assert.equal(race.filter((r) => r.status === 0).length, 1);
       assert.equal(race.filter((r) => r.status !== 0).length, 1);
       assert.match(race.find((r) => r.status !== 0)!.stderr, /already exists/i);
@@ -420,7 +433,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
       const secVal = synthSecret("bl6trunc");
-      vault.setSecret({ name: "bl6key", value: secVal, allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "bl6key", value: secVal, allowedHosts: ["api.example.com"] }, TEST_PASS);
 
       assert.equal(DEFAULT_MAX_OUTPUT_BYTES, 1 * 1024 * 1024);
 

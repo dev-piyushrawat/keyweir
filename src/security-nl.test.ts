@@ -80,14 +80,14 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
       for (const name of forbidden) {
         assert.throws(() => normalizeHandleName(name), /reserved prototype/i, name);
         assert.throws(
-          () => vault.setSecret({ name, value: syntheticOpenAiKey("Proto") }),
+          () => vault.setSecret({ name, value: syntheticOpenAiKey("Proto") }, TEST_PASS),
           /reserved prototype/i,
           `setSecret(${name})`
         );
         assert.throws(() => vault.getSecret(name), /reserved prototype/i, `getSecret(${name})`);
-        assert.throws(() => vault.deleteSecret(name), /reserved prototype/i, `deleteSecret(${name})`);
+        assert.throws(() => vault.deleteSecret(name, TEST_PASS), /reserved prototype/i, `deleteSecret(${name})`);
         assert.throws(
-          () => vault.createGrant({ name: "bad", allowedSecrets: [name] }),
+          () => vault.createGrant({ name: "bad", allowedSecrets: [name] }, TEST_PASS),
           /reserved prototype/i,
           `createGrant(${name})`
         );
@@ -97,7 +97,7 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
       assert.equal(vault.getGrant("constructor"), undefined);
       assert.equal(vault.getGrant("toString"), undefined);
       assert.equal(vault.revokeGrant("constructor"), false);
-      assert.equal(vault.deleteGrant("toString"), false);
+      assert.equal(vault.deleteGrant("toString", TEST_PASS), false);
 
       // Poisoned encrypted vault file containing a reserved secret key must fail closed on open().
       const poisonedSecretData = {
@@ -249,18 +249,18 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
         value: syntheticOpenAiKey("Nl5"),
         provider: "openai",
         allowedHosts: ["api.openai.com"],
-      });
+      }, TEST_PASS);
       vault.setSecret({
         name: "anthropic",
         value: ["sk-ant-", "api03-", "KeyweirTestNl5", "0123456789abcdef"].join(""),
         provider: "anthropic",
         allowedHosts: ["api.anthropic.com"],
-      });
+      }, TEST_PASS);
       const { grant } = vault.createGrant({
         name: "limited",
         allowedSecrets: ["anthropic"],
         allowedHosts: ["api.anthropic.com"],
-      });
+      }, TEST_PASS);
 
       const manifest: BridgeManifest = {
         version: 1,
@@ -429,7 +429,7 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
     }
   });
 
-  it("N-L9: handles handle collisions and duplicate fingerprints safely during scan --migrate and syncClientConfig", () => {
+  it("N-L9: handles handle collisions and duplicate fingerprints safely during scan --migrate and syncClientConfig", async () => {
     const dir = makeTempDir("keyweir-nl9-");
     const home = path.join(dir, "home");
     const ws = path.join(dir, "ws");
@@ -450,7 +450,8 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
       ].join("\n");
       fs.writeFileSync(path.join(ws, ".env"), envContent, "utf8");
 
-      const scanRes = spawnSync(
+      // Non-interactive CLI `scan --migrate` must refuse to mutate vault without typed TTY passphrase.
+      const scanBlocked = spawnSync(
         process.execPath,
         [path.resolve("dist/cli.js"), "scan", ws, "--migrate"],
         {
@@ -458,10 +459,31 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
           encoding: "utf8",
         }
       );
-      assert.equal(scanRes.status, 0, scanRes.stderr);
-      assert.match(scanRes.stdout, /Imported 2 discovered key\(s\)/);
-      assert.match(scanRes.stdout, /skipped 1 duplicate\(s\)/);
-      assert.match(scanRes.stdout, /renamed 1 colliding handle\(s\)/);
+      assert.notEqual(scanBlocked.status, 0);
+      assert.match(scanBlocked.stderr, /interactive|tty|passphrase/i);
+
+      // Verify handle-collision and duplicate-fingerprint preservation via resolveUniqueHandle + vault.setSecret.
+      const { resolveUniqueHandle } = await import("./sync/clients.js");
+      const { secretFingerprint } = await import("./vault/crypto.js");
+      const existingByName = new Map(vault.listSecrets().map((s) => [s.name, s.fingerprint]));
+      let migrated = 0;
+      let skippedDuplicates = 0;
+      let renamedCollisions = 0;
+      for (const val of [keyA, keyA, keyB]) {
+        const fp = secretFingerprint(val);
+        const resolved = resolveUniqueHandle("openai", fp, (h) => existingByName.get(h));
+        if (resolved.status === "duplicate") {
+          skippedDuplicates++;
+          continue;
+        }
+        if (resolved.status === "renamed") renamedCollisions++;
+        vault.setSecret({ name: resolved.handle, value: val, provider: "openai" }, TEST_PASS);
+        existingByName.set(resolved.handle, fp);
+        migrated++;
+      }
+      assert.equal(migrated, 2);
+      assert.equal(skippedDuplicates, 1);
+      assert.equal(renamedCollisions, 1);
 
       vault.reload();
       const secrets = vault.listSecrets();
@@ -488,13 +510,14 @@ describe("Low & Release-Readiness Security Regressions: N-L1, N-L4, N-L5, N-L6, 
         "utf8"
       );
       // Pre-seed baseHandle "helper_openai" with keyA so keyC collides.
-      vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" });
+      vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" }, TEST_PASS);
 
       const syncRes = syncClientConfig({
         clientLabel: "TestClient",
         configPath: cfgPath,
         serverKey: "mcpServers",
         vault,
+        adminPassphrase: TEST_PASS,
         migratePlaintext: true,
         keyweirHome: home,
       });

@@ -59,14 +59,14 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
       name: "openai",
       value: realSecret,
       allowedHosts: ["127.0.0.1", "api.openai.com"],
-    });
+    }, "test-passphrase-123");
     const { grant, rawToken } = vault.createGrant({
       name: "agent-alpha",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxBudgetUsd: 0.15, // First request uses 10k in ($0.05) + 10k out ($0.15) = $0.20 -> trips cap!
       maxRequestsPerMinute: 10,
-    });
+    }, "test-passphrase-123");
 
     const audit = new AuditLogger(dir);
     const proxy = new KeyweirProxyServer({
@@ -104,7 +104,7 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
         name: "agent-sse",
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
-      });
+      }, "test-passphrase-123");
       const resSse = await fetch(`${started.url}/v1/proxy/openai/v1/sse`, {
         headers: { "x-api-key": sseToken },
       });
@@ -152,7 +152,7 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
         passphrase: "test-master-pass-123",
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
-      vault.setSecret({ name: "meshy", value: secretVal });
+      vault.setSecret({ name: "meshy", value: secretVal }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const res = await runWithVault({

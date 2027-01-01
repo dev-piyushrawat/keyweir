@@ -504,8 +504,8 @@ describe("Medium Security Regressions: N-M1, N-M2, N-M3, N-M5, N-M6, N-M8 & N-M9
         name: "openai",
         value: ["sk", "proj", "NM6_DELETED_VAULT_001122334455"].join("-"),
         allowedHosts: ["api.openai.com"],
-      });
-      const { rawToken } = vault.createGrant({ name: "stale", allowedSecrets: ["openai"] });
+      }, TEST_PASS);
+      const { rawToken } = vault.createGrant({ name: "stale", allowedSecrets: ["openai"] }, TEST_PASS);
       const audit = new AuditLogger(dir);
       const proxy = new KeyweirProxyServer({ vault, audit, port: 0 });
       const pStart = await proxy.start();
@@ -515,7 +515,7 @@ describe("Medium Security Regressions: N-M1, N-M2, N-M3, N-M5, N-M6, N-M8 & N-M9
         assert.throws(() => vault.reloadIfChanged(), /deleted/i);
         assert.throws(() => vault.getSecret("openai"), /invalidated|deleted/i);
         assert.throws(() => vault.verifyGrantToken(rawToken), /invalidated|deleted/i);
-        assert.throws(() => vault.setSecret({ name: "newk", value: "abc123456" }), /invalidated|deleted/i);
+        assert.throws(() => vault.setSecret({ name: "newk", value: "abc123456" }, TEST_PASS), /invalidated|deleted/i);
 
         // Proxy returns 503 cleanly instead of serving stale RAM or crashing.
         const health = await fetch(`${pStart.url}/health`);
@@ -559,12 +559,12 @@ describe("Medium Security Regressions: N-M1, N-M2, N-M3, N-M5, N-M6, N-M8 & N-M9
       name: "openai",
       value: ["sk", "proj", "NM89_SECRET_VALUE_001122334455"].join("-"),
       allowedHosts: ["127.0.0.1", "api.openai.com"],
-    });
+    }, TEST_PASS);
     const { rawToken } = vault.createGrant({
       name: "nm89-g",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1", "api.openai.com"],
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,

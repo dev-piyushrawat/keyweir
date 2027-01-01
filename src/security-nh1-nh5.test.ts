@@ -69,7 +69,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         name: "openai",
         value: openaiVal,
         allowedHosts: ["api.openai.com"],
-      });
+      }, TEST_PASS);
 
       // Usage extractor rejects NaN, Infinity, -Infinity, negative, float, null, string, nested invalid.
       for (const bad of [NaN, Infinity, -Infinity, -1, -100, 1.5, null, "100", {}]) {
@@ -110,21 +110,21 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
             name: "bad-budget",
             allowedSecrets: ["openai"],
             maxBudgetUsd: badLimit as unknown as number,
-          })
+          }, TEST_PASS)
         );
         assert.throws(() =>
           vault.createGrant({
             name: "bad-rpm",
             allowedSecrets: ["openai"],
             maxRequestsPerMinute: badLimit as unknown as number,
-          })
+          }, TEST_PASS)
         );
         assert.throws(() =>
           vault.createGrant({
             name: "bad-total",
             allowedSecrets: ["openai"],
             maxRequestsTotal: badLimit as unknown as number,
-          })
+          }, TEST_PASS)
         );
       }
       for (const badTtl of [0, -10, NaN, Infinity, "10" as unknown as number]) {
@@ -133,7 +133,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
             name: "bad-ttl",
             allowedSecrets: ["openai"],
             ttlSeconds: badTtl,
-          })
+          }, TEST_PASS)
         );
       }
 
@@ -142,24 +142,24 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         name: "zero-budget",
         allowedSecrets: ["openai"],
         maxBudgetUsd: 0,
-      });
+      }, TEST_PASS);
       const gZeroRpm = vault.createGrant({
         name: "zero-rpm",
         allowedSecrets: ["openai"],
         maxRequestsPerMinute: 0,
-      });
+      }, TEST_PASS);
       const gZeroTotal = vault.createGrant({
         name: "zero-total",
         allowedSecrets: ["openai"],
         maxRequestsTotal: 0,
-      });
+      }, TEST_PASS);
       const gUnlim = vault.createGrant({
         name: "explicit-unlim",
         allowedSecrets: ["openai"],
         maxBudgetUsd: "unlimited",
         maxRequestsPerMinute: "unlimited",
         maxRequestsTotal: "unlimited",
-      });
+      }, TEST_PASS);
       const rl = new RateLimiter();
       for (const g of [gZeroBudget.grant, gZeroRpm.grant, gZeroTotal.grant]) {
         const d = evaluateGrantPolicy({
@@ -192,7 +192,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         name: "valid-cap",
         allowedSecrets: ["openai"],
         maxBudgetUsd: 0.05,
-      });
+      }, TEST_PASS);
       assert.throws(() => vault.recordGrantUsage(gValid.grant.id, 1, NaN));
       assert.throws(() => vault.recordGrantUsage(gValid.grant.id, 1, Infinity));
       assert.throws(() => vault.recordGrantUsage(gValid.grant.id, 1, -50));
@@ -259,13 +259,13 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
       name: "openai",
       value: ["sk", "proj", "NH2_ATOMIC_OPENAI_001122334455"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     vault.setSecret({
       name: "customsvc",
       value: "cust_nh2_secret_112233445566",
       provider: "custom",
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
 
     // Non-LLM / unknown pricing reserve must never be free.
     assert.ok(computeConservativePreflightUsd({ provider: "custom" }) >= 0.05);
@@ -277,25 +277,25 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxBudgetUsd: 0.01,
-    });
+    }, TEST_PASS);
     const gCust = vault.createGrant({
       name: "cust-cap",
       allowedSecrets: ["customsvc"],
       allowedHosts: ["127.0.0.1"],
       maxBudgetUsd: 0.01,
-    });
+    }, TEST_PASS);
     const gStrict = vault.createGrant({
       name: "strict-cap",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxBudgetUsd: 0.01,
-    });
+    }, TEST_PASS);
     const gBadUsage = vault.createGrant({
       name: "bad-usage",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxBudgetUsd: 1.0,
-    });
+    }, TEST_PASS);
 
     const proxy = new KeyweirProxyServer({
       vault,
@@ -364,7 +364,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
         maxRequestsTotal: 3,
-      });
+      }, TEST_PASS);
       const distRoot = path.resolve("dist");
       const storeUrl = pathToFileURL(path.join(distRoot, "vault/store.js")).href;
       const policyUrl = pathToFileURL(path.join(distRoot, "proxy/policy.js")).href;
@@ -433,7 +433,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         allowedHosts: ["127.0.0.1"],
         maxRequestsTotal: 1,
         maxRequestsPerMinute: 10,
-      });
+      }, TEST_PASS);
       const runner = new BridgeRunner(
         validateBridgeManifest({
           version: 1,
@@ -486,7 +486,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         allowedSecrets: ["openai"],
         allowedHosts: ["127.0.0.1"],
         maxRequestsTotal: 1,
-      });
+      }, TEST_PASS);
       fs.writeFileSync(
         quotaPath,
         JSON.stringify({
@@ -585,13 +585,13 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
       name: "openai",
       value: ["sk", "proj", "NH4_ABORT_SECRET_001122334455"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "abort-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
       maxRequestsTotal: 5,
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,
@@ -726,12 +726,12 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
       scryptParams: FAST_SCRYPT,
     });
     const audit = new AuditLogger(dir);
-    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] });
+    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] }, TEST_PASS);
     const { rawToken } = vault.createGrant({
       name: "nh1-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,
@@ -993,12 +993,12 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         name: "rebind",
         value: "p21_secret_value_11223344",
         allowedHosts: ["rebind.example.test"],
-      });
+      }, TEST_PASS);
       const { rawToken } = vault.createGrant({
         name: "rebind-g",
         allowedSecrets: ["rebind"],
         allowedHosts: ["rebind.example.test"],
-      });
+      }, TEST_PASS);
       let lookupCalls = 0;
       const proxy = new KeyweirProxyServer({
         vault,
@@ -1065,7 +1065,7 @@ describe("High Security Regressions: N-H1 through N-H5", () => {
         name: "stress",
         allowedSecrets: ["rebind"],
         allowedHosts: ["rebind.example.test"],
-      });
+      }, TEST_PASS);
       const storeUrl = pathToFileURL(path.resolve("dist/vault/store.js")).href;
       const wCode = `
         import { KeyweirVault } from ${JSON.stringify(storeUrl)};

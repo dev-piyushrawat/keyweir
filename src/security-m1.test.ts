@@ -149,7 +149,7 @@ describe("Phase 1 Medium Security Regressions: M-1, M-2, M-6, M-7 & M-8", () => 
         passphrase: "long-enough-master-pass-123",
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
-      assert.throws(() => vault.rotateMasterPassphrase("tiny"), /at least 12 characters/i);
+      assert.throws(() => vault.rotateMasterPassphrase("tiny", false, "long-enough-master-pass-123"), /at least 12 characters/i);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

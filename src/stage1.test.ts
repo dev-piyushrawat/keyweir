@@ -27,7 +27,7 @@ describe("Stage 1: Vault Crypto & Storage", () => {
       vault.setSecret({
         name: "openai",
         value: testOpenAi,
-      });
+      }, "correct-horse-battery-staple");
       // Raw vault file on disk must never contain plaintext secret or handle name
       const disk = fs.readFileSync(vault.vaultPath, "utf8");
       assert.equal(disk.includes("TestSecretValueForUnitTesting"), false);
@@ -77,12 +77,12 @@ describe("Stage 1: Vault Crypto & Storage", () => {
         passphrase: "test-master-pass-123",
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
-      vault.setSecret({ name: "github", value: "ghp_ExampleSyntheticTokenValue0000000000000000" });
+      vault.setSecret({ name: "github", value: "ghp_ExampleSyntheticTokenValue0000000000000000" }, "test-master-pass-123");
       const { grant, rawToken } = vault.createGrant({
         name: "ci-agent",
         allowedSecrets: ["github"],
         maxBudgetUsd: 2.5,
-      });
+      }, "test-master-pass-123");
       assert.equal(rawToken.startsWith("kw_ag_"), true);
       assert.equal(grant.tokenHash.includes(rawToken), false);
       assert.equal(vault.verifyGrantToken(rawToken)?.id, grant.id);

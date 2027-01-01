@@ -28,7 +28,7 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const secretVal = ["sk", "proj", "BRIDGE_SECRET_VALUE_9876543210abcdef12"].join("-");
-      vault.setSecret({ name: "openai", value: secretVal });
+      vault.setSecret({ name: "openai", value: secretVal }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       // Starter templates must all validate cleanly
@@ -82,19 +82,27 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
       assert.equal(trav.ok, false);
       assert.match(String(trav.error), /escapes workspace sandbox/i);
 
-      // 2) Confirmation gate returns dry-run preview + token first
+      // 2) Create scoped grant for command bridge execution (proxy-token mode by default)
+      const { grant: bridgeGrant } = vault.createGrant(
+        { name: "bridge-test", allowedSecrets: ["openai"], allowedHosts: ["api.openai.com"] },
+        "test-master-pass-123"
+      );
+
+      // Confirmation gate returns dry-run preview + token first
       const hostileArg = "hello; echo PWNED";
       const first = await runner.execute({
         toolName: "run_echo",
         args: { script: "echo_arg.js", note: hostileArg },
         vault,
         audit,
+        grantNameOrId: bridgeGrant.id,
         returnConfirmToken: true,
       });
       assert.equal(first.needsConfirmation, true);
       assert.ok(first.confirmToken);
 
-      // 3) Confirmed execution passes hostile string as literal argv (no shell!) and scrubs secret
+      // 3) Confirmed execution passes hostile string as literal argv (no shell!),
+      //    passes only an ephemeral proxy token (never raw secret), and scrubs output
       const second = await runner.execute({
         toolName: "run_echo",
         args: {
@@ -104,12 +112,13 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         },
         vault,
         audit,
+        grantNameOrId: bridgeGrant.id,
       });
-      assert.equal(second.ok, true);
+      assert.equal(second.ok, true, second.error);
       const out = second.output as { stdout: string };
       assert.equal(out.stdout.includes(`ARG=${hostileArg}`), true);
       assert.equal(out.stdout.includes(secretVal), false);
-      assert.equal(out.stdout.includes("[REDACTED:keyweir:openai]"), true);
+      assert.equal(out.stdout.includes("[REDACTED:keyweir:keyweir_grant]"), true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -157,7 +166,7 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       const fakeKey = ["sk", "proj", "MCP_NEVER_EXPOSE_9876543210KlmNpQrSt"].join("-");
-      vault.setSecret({ name: "openai", value: fakeKey });
+      vault.setSecret({ name: "openai", value: fakeKey }, "test-master-pass-123");
       const audit = new AuditLogger(dir);
 
       const mcp = new KeyweirMcpServer({ vault, audit });
@@ -204,6 +213,7 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         configPath: cfgPath,
         serverKey: "mcpServers",
         vault,
+        adminPassphrase: "test-master-pass-123",
         migratePlaintext: true,
         keyweirHome: dir,
       });

@@ -217,12 +217,12 @@ describe("Phase 1 Security Remediations: FA-H1, FA-H2, FA-H3, FA-M2 & FA-M9", ()
     const home = makeTempDir("keyweir-fah1-");
     const vault = KeyweirVault.init({ home, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
     const audit = new AuditLogger(home);
-    vault.setSecret({ name: "openai", value: secretVal, provider: "openai", allowedHosts: ["127.0.0.1"] });
+    vault.setSecret({ name: "openai", value: secretVal, provider: "openai", allowedHosts: ["127.0.0.1"] }, TEST_PASS);
     const { grant, rawToken } = vault.createGrant({
       name: "g",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
-    });
+    }, TEST_PASS);
     const proxy = new KeyweirProxyServer({
       vault,
       audit,
@@ -849,18 +849,18 @@ describe("Phase 1 Security Remediations: FA-H1, FA-H2, FA-H3, FA-M2 & FA-M9", ()
     const home = makeTempDir("keyweir-fam9-");
     try {
       const vault = KeyweirVault.init({ home, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
-      vault.setSecret({ name: "openai", value: syntheticKey("Meth"), provider: "openai", allowedHosts: ["api.openai.com"] });
+      vault.setSecret({ name: "openai", value: syntheticKey("Meth"), provider: "openai", allowedHosts: ["api.openai.com"] }, TEST_PASS);
 
       assert.throws(
-        () => vault.createGrant({ name: "empty", allowedSecrets: ["openai"], allowedMethods: [] }),
+        () => vault.createGrant({ name: "empty", allowedSecrets: ["openai"], allowedMethods: [] }, TEST_PASS),
         /non-empty/i
       );
       assert.throws(
-        () => vault.createGrant({ name: "blank", allowedSecrets: ["openai"], allowedMethods: ["  "] }),
+        () => vault.createGrant({ name: "blank", allowedSecrets: ["openai"], allowedMethods: ["  "] }, TEST_PASS),
         /valid HTTP method/i
       );
 
-      const { grant } = vault.createGrant({ name: "ok", allowedSecrets: ["openai"] });
+      const { grant } = vault.createGrant({ name: "ok", allowedSecrets: ["openai"] }, TEST_PASS);
       assert.deepEqual(grant.allowedMethods, ["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
       const emptyGrant = { ...grant, allowedMethods: [] };

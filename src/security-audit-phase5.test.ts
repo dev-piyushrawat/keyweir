@@ -167,8 +167,8 @@ describe("Audit Phase 5 Regressions: B-L5, B-L6, B-L7, B-L8 & B-L9", () => {
       const fpC = secretFingerprint(keyC);
       const keyA = ["sk", "proj", "ExistingKeyA_1aB2cD3eF4gH5iJ6kL7mN8oP"].join("-");
       const keyB = ["sk", "proj", "ExistingKeyB_9qR0sT1uV2wX3yZ4aB5cD6eF"].join("-");
-      vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" });
-      vault.setSecret({ name: `helper_openai_${fpC.slice(0, 6)}`, value: keyB, provider: "openai" });
+      vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" }, TEST_PASS);
+      vault.setSecret({ name: `helper_openai_${fpC.slice(0, 6)}`, value: keyB, provider: "openai" }, TEST_PASS);
 
       const cfgPath = path.join(dir, "mcp.json");
       fs.writeFileSync(
@@ -189,6 +189,7 @@ describe("Audit Phase 5 Regressions: B-L5, B-L6, B-L7, B-L8 & B-L9", () => {
         configPath: cfgPath,
         serverKey: "mcpServers",
         vault,
+        adminPassphrase: TEST_PASS,
         migratePlaintext: true,
         keyweirHome: dir,
       });

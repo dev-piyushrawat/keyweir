@@ -41,12 +41,12 @@ describe("Low Security Regressions: L-1 through L-6", () => {
       passphrase: "valid-master-pass-123",
       scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
     });
-    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] });
+    vault.setSecret({ name: "openai", value: secretVal, allowedHosts: ["127.0.0.1"] }, "valid-master-pass-123");
     const { rawToken } = vault.createGrant({
       name: "cookie-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
-    });
+    }, "valid-master-pass-123");
     const audit = new AuditLogger(dir);
     const proxy = new KeyweirProxyServer({
       vault,
@@ -149,12 +149,12 @@ describe("Low Security Regressions: L-1 through L-6", () => {
       name: "openai",
       value: ["sk", "proj", "L4_STREAM_TEST_0011223344556677"].join("-"),
       allowedHosts: ["127.0.0.1"],
-    });
+    }, "valid-master-pass-123");
     const { rawToken } = vault.createGrant({
       name: "stream-bot",
       allowedSecrets: ["openai"],
       allowedHosts: ["127.0.0.1"],
-    });
+    }, "valid-master-pass-123");
     const audit = new AuditLogger(dir);
     const proxy = new KeyweirProxyServer({
       vault,
@@ -238,7 +238,7 @@ describe("Low Security Regressions: L-1 through L-6", () => {
         name: "openai",
         value: ["sk", "proj", "L5_MCP_LIMIT_001122334455667788"].join("-"),
         allowedHosts: ["127.0.0.1"],
-      });
+      }, "valid-master-pass-123");
       const audit = new AuditLogger(dir);
       const mcp = new KeyweirMcpServer({
         vault,
@@ -324,12 +324,12 @@ describe("Low Security Regressions: L-1 through L-6", () => {
         scryptParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
       });
       assert.throws(
-        () => vault.setSecret({ name: "bad", value: "synthetic_val_123456", allowedHosts: ["*"] }),
+        () => vault.setSecret({ name: "bad", value: "synthetic_val_123456", allowedHosts: ["*"] }, "valid-master-pass-123"),
         /forbidden/i
       );
-      vault.setSecret({ name: "good", value: "synthetic_val_123456", allowedHosts: ["api.openai.com"] });
+      vault.setSecret({ name: "good", value: "synthetic_val_123456", allowedHosts: ["api.openai.com"] }, "valid-master-pass-123");
       assert.throws(
-        () => vault.createGrant({ name: "bad-gr", allowedSecrets: ["good"], allowedHosts: ["*"] }),
+        () => vault.createGrant({ name: "bad-gr", allowedSecrets: ["good"], allowedHosts: ["*"] }, "valid-master-pass-123"),
         /forbidden/i
       );
 

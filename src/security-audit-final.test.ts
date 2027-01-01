@@ -233,7 +233,7 @@ describe("Final Release-Readiness Remediation: FR-M1, FR-M2, FR-M3, FR-M4 & FR-L
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const secretVal = synthSecret("McpErr");
-      vault.setSecret({ name: "mcp_secret", value: secretVal, allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "mcp_secret", value: secretVal, allowedHosts: ["api.example.com"] }, TEST_PASS);
       const audit = new AuditLogger(dir);
       const mcp = new KeyweirMcpServer({ vault, audit });
 
@@ -294,7 +294,7 @@ describe("Final Release-Readiness Remediation: FR-M1, FR-M2, FR-M3, FR-M4 & FR-L
       assert.equal(MAX_MCP_PENDING_REQUESTS, 32);
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const secretVal = synthSecret("Overload");
-      vault.setSecret({ name: "ov_secret", value: secretVal, allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "ov_secret", value: secretVal, allowedHosts: ["api.example.com"] }, TEST_PASS);
       const audit = new AuditLogger(dir);
 
       const mcp = new KeyweirMcpServer({ vault, audit });

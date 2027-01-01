@@ -43,7 +43,7 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "synth_api", value: synthSecret("ro"), allowedHosts: ["api.example.com"] });
+      vault.setSecret({ name: "synth_api", value: synthSecret("ro"), allowedHosts: ["api.example.com"] }, TEST_PASS);
 
       const roGrant = vault.createGrant({
         name: "http-get-only",
@@ -51,7 +51,7 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
         allowedMethods: ["GET"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       await assert.rejects(
         () =>
           runWithVault({
@@ -73,7 +73,7 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
         allowedMethods: ["POST"],
         maxRequestsTotal: 5,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       const res = await runWithVault({
         vault,
         audit,
@@ -108,12 +108,12 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
       assert.equal(runCli(["-x"], env).status, 1);
       assert.equal(runCli(["init", "--force=true"], env).status, 1);
 
-      // Initialize vault and two synthetic secrets.
-      assert.equal(runCli(["init"], env).status, 0);
-      assert.equal(runCli(["set", "sec_a", "--value-stdin", "--hosts", "api.example.com"], env, { input: `${secA}\n` }).status, 0);
-      assert.equal(runCli(["set", "sec_b", "--value-stdin", "--hosts", "api.example.com"], env, { input: `${secB}\n` }).status, 0);
+      // Initialize vault and two synthetic secrets via library API (CLI set/grant create now require TTY passphrase).
+      const initVault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
+      initVault.setSecret({ name: "sec_a", value: secA, allowedHosts: ["api.example.com"] }, TEST_PASS);
+      initVault.setSecret({ name: "sec_b", value: secB, allowedHosts: ["api.example.com"] }, TEST_PASS);
 
-      // Invalid grant flags must fail closed without creating any grant.
+      // Invalid grant flags must fail closed during CLI arg parsing without creating any grant.
       const badGrantCases: Array<[string[], RegExp]> = [
         [["grant", "create", "bad1", "--secrets", "sec_a", "--ttll", "1h"], /unknown flag/i],
         [["grant", "create", "bad2", "--secrets", "sec_a", "--bdget", "1"], /unknown flag/i],
@@ -140,17 +140,23 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
         assert.match(res.stderr, pattern, `Unexpected stderr for ${args.join(" ")}: ${res.stderr}`);
       }
 
-      // Valid grant syntax (explicit zeros, decimals, unlimited, TTL, flag-before-name).
-      const zeroOk = runCli(
+      // Non-interactive `grant create` must fail closed even with valid flags and KEYWEIR_MASTER_KEY.
+      const nonTtyCreate = runCli(
         ["grant", "create", "zero-ok", "--secrets", "sec_a", "--rpm", "0", "--budget", "0", "--max-requests", "0", "--ttl", "30m"],
         env
       );
-      assert.equal(zeroOk.status, 0, zeroOk.stderr);
-      const decOk = runCli(
-        ["grant", "create", "--secrets", "sec_a,sec_b", "unlim-ok", "--rpm", "unlimited", "--budget", "2.5", "--max-requests", "unlimited", "--ttl", "24h"],
-        env
+      assert.equal(nonTtyCreate.status, 1);
+      assert.match(nonTtyCreate.stderr, /interactive|tty|passphrase/i);
+
+      // Seed grants via library API with explicit passphrase and verify strict limit semantics.
+      initVault.createGrant(
+        { name: "zero-ok", allowedSecrets: ["sec_a"], maxRequestsPerMinute: 0, maxBudgetUsd: 0, maxRequestsTotal: 0, ttlSeconds: 1800 },
+        TEST_PASS
       );
-      assert.equal(decOk.status, 0, decOk.stderr);
+      initVault.createGrant(
+        { name: "unlim-ok", allowedSecrets: ["sec_a", "sec_b"], maxRequestsPerMinute: "unlimited", maxBudgetUsd: 2.5, maxRequestsTotal: "unlimited", ttlSeconds: 86400 },
+        TEST_PASS
+      );
 
       const vault = KeyweirVault.open({ home: dir, passphrase: TEST_PASS });
       assert.equal(vault.listGrants().length, 2);
@@ -235,9 +241,9 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
     const dir = makeTempDir("keyweir-bl1-");
     try {
       const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
-      assert.equal(runCli(["init"], env).status, 0);
-      assert.equal(runCli(["set", "synth_api", "--value-stdin", "--hosts", "api.example.com"], env, { input: `${synthSecret("bl1")}\n` }).status, 0);
-      assert.equal(runCli(["grant", "create", "list-bot", "--secrets", "synth_api"], env).status, 0);
+      const vBl1 = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
+      vBl1.setSecret({ name: "synth_api", value: synthSecret("bl1"), allowedHosts: ["api.example.com"] }, TEST_PASS);
+      vBl1.createGrant({ name: "list-bot", allowedSecrets: ["synth_api"] }, TEST_PASS);
 
       const vault = KeyweirVault.open({ home: dir, passphrase: TEST_PASS });
       const storedHash = vault.getGrant("list-bot")!.tokenHash;

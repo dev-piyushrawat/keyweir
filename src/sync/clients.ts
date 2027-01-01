@@ -225,6 +225,7 @@ export function syncClientConfig(options: {
   configPath: string;
   serverKey: "mcpServers" | "servers";
   vault?: KeyweirVault;
+  adminPassphrase?: string;
   migratePlaintext?: boolean;
   dryRun?: boolean;
   grantName?: string;
@@ -400,6 +401,11 @@ export function syncClientConfig(options: {
     result.warning = `Dry run: ${foundPlaintextLeaks.length} potential plaintext secret(s) detected. Re-run with \`--migrate\` (or supply a vault) to encrypt backups and migrate keys safely.`;
   }
 
+  // Verify admin passphrase BEFORE creating backups or mutating vault/config when migrating secrets.
+  if (!options.dryRun && options.vault && pendingVaultWrites.length > 0) {
+    options.vault.assertAdminPassphrase(options.adminPassphrase, "migrating secrets into the vault");
+  }
+
   if (!options.dryRun) {
     if (exists && rawOrig) {
       const backupsDir = getBackupsDir(options.keyweirHome ?? getKeyweirHome());
@@ -432,7 +438,7 @@ export function syncClientConfig(options: {
     if (options.vault && pendingVaultWrites.length > 0) {
       try {
         for (const item of pendingVaultWrites) {
-          options.vault.setSecret(item);
+          options.vault.setSecret(item, options.adminPassphrase!);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

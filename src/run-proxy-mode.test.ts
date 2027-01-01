@@ -29,7 +29,7 @@ describe("Task 1: Safe-by-default keyweir run (proxy token mode)", () => {
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "openai", value: synthOpenAiKey("T1Req") });
+      vault.setSecret({ name: "openai", value: synthOpenAiKey("T1Req") }, TEST_PASS);
 
       // Default runWithVault() without grantNameOrId must fail closed.
       await assert.rejects(
@@ -65,14 +65,14 @@ describe("Task 1: Safe-by-default keyweir run (proxy token mode)", () => {
       process.env.INHERITED_REF_TEST = "kwref://openai";
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "openai", value: realKey, allowedHosts: ["api.openai.com"] });
+      vault.setSecret({ name: "openai", value: realKey, allowedHosts: ["api.openai.com"] }, TEST_PASS);
       const { grant: parent, rawToken: parentToken } = vault.createGrant({
         name: "dev-agent",
         allowedSecrets: ["openai"],
         allowedHosts: ["api.openai.com"],
         maxRequestsTotal: 5,
         ttlSeconds: 300,
-      });
+      }, TEST_PASS);
 
       // Child writes observed token to a temp file (stdout itself scrubs kw_ag_ tokens!)
       // and prints reversed/spaced values to stdout.
@@ -170,7 +170,7 @@ describe("Task 1: Safe-by-default keyweir run (proxy token mode)", () => {
         allowedHosts: ["api.openai.com"],
         maxRequestsTotal: 1,
         maxBudgetUsd: 1,
-      });
+      }, TEST_PASS);
       const eph1 = vault.createEphemeralRunGrant(singleParent.id, 60);
       const eph2 = vault.createEphemeralRunGrant(singleParent.id, 60);
       const { QuotaLedger, RateLimiter } = await import("./proxy/policy.js");
@@ -220,8 +220,8 @@ describe("Task 1: Safe-by-default keyweir run (proxy token mode)", () => {
         trustDevice: true,
       });
       const audit = new AuditLogger(dir);
-      vault.setSecret({ name: "openai", value: realKey });
-      vault.createGrant({ name: "raw-g", allowedSecrets: ["openai"] });
+      vault.setSecret({ name: "openai", value: realKey }, TEST_PASS);
+      vault.createGrant({ name: "raw-g", allowedSecrets: ["openai"] }, TEST_PASS);
 
       // Library call with injectRaw: true must fail without explicit adminPassphrase (even with KEYWEIR_MASTER_KEY set).
       await assert.rejects(

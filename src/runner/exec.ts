@@ -265,6 +265,134 @@ export function buildSanitizedChildEnv(
 }
 
 /**
+ * Runs a local subprocess with zero secrets injected (sanitized env, `shell: false`,
+ * process-tree kill on timeout, bounded scrubbed stdout/stderr). Used by `BridgeRunner`
+ * for command tools that declare no `secretEnv` bindings so `runWithVault()` can keep
+ * requiring `--grant` unconditionally.
+ */
+export async function runScrubbedCommand(opts: {
+  vault: KeyweirVault;
+  audit: AuditLogger;
+  command: string;
+  args: string[];
+  cwd?: string;
+  extraEnv?: Record<string, string>;
+  grantId?: string;
+  grantName?: string;
+  maxOutputBytes?: number;
+  timeoutMs?: number;
+  stdout?: NodeJS.WritableStream;
+  stderr?: NodeJS.WritableStream;
+}): Promise<ExecWithVaultResult> {
+  const startMs = Date.now();
+  const maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  if (
+    typeof maxOutputBytes !== "number" ||
+    !Number.isFinite(maxOutputBytes) ||
+    !Number.isInteger(maxOutputBytes) ||
+    maxOutputBytes < 0
+  ) {
+    throw new Error("Invalid maxOutputBytes: must be a non-negative finite integer.");
+  }
+  const childEnv: NodeJS.ProcessEnv = buildSanitizedChildEnv(process.env, opts.extraEnv);
+  for (const [k, v] of Object.entries(childEnv)) {
+    if (typeof v === "string" && v.startsWith(HANDLE_PREFIX)) delete childEnv[k];
+  }
+  const allSecrets: SecretEntry[] = [...opts.vault.getAllSecretsInternal()];
+  const stdoutScrubber = new StreamingScrubber(allSecrets);
+  const stderrScrubber = new StreamingScrubber(allSecrets);
+  const stdoutCapture = createBoundedCapture("stdout", maxOutputBytes);
+  const stderrCapture = createBoundedCapture("stderr", maxOutputBytes);
+
+  const exitCode = await new Promise<number>((resolve, reject) => {
+    const child = spawn(opts.command, opts.args, {
+      cwd: opts.cwd ?? process.cwd(),
+      env: childEnv,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let finished = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const settleReject = (err: Error) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      reject(err);
+    };
+    const settleResolve = (code: number) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      resolve(code);
+    };
+    if (opts.timeoutMs && opts.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child, () => {
+          settleReject(new Error(`Command timed out after ${opts.timeoutMs}ms.`));
+        });
+      }, opts.timeoutMs);
+    }
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      const clean = stdoutScrubber.push(chunk);
+      if (clean) {
+        stdoutCapture.append(clean);
+        opts.stdout?.write(clean);
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      const clean = stderrScrubber.push(chunk);
+      if (clean) {
+        stderrCapture.append(clean);
+        opts.stderr?.write(clean);
+      }
+    });
+    child.once("error", settleReject);
+    child.once("close", (code) => {
+      const tailOut = stdoutScrubber.flush();
+      if (tailOut) {
+        stdoutCapture.append(tailOut);
+        opts.stdout?.write(tailOut);
+      }
+      const tailErr = stderrScrubber.flush();
+      if (tailErr) {
+        stderrCapture.append(tailErr);
+        opts.stderr?.write(tailErr);
+      }
+      if (!timedOut) settleResolve(code ?? 1);
+    });
+  });
+
+  const outCap = stdoutCapture.finalize();
+  const errCap = stderrCapture.finalize();
+  const redactionCount = stdoutScrubber.getTotalRedactions() + stderrScrubber.getTotalRedactions();
+  const durationMs = Date.now() - startMs;
+  opts.audit.log({
+    kind: "exec_run",
+    grantId: opts.grantId,
+    grantName: opts.grantName,
+    statusCode: exitCode,
+    latencyMs: durationMs,
+    redactionCount: redactionCount || undefined,
+    detail: opts.command,
+  });
+  return {
+    exitCode,
+    redactionCount,
+    stdoutText: outCap.text,
+    stderrText: errCap.text,
+    stdoutTruncated: outCap.truncated,
+    stderrTruncated: errCap.truncated,
+    durationMs,
+  };
+}
+
+/**
  * Spawns a subprocess via `shell: false`.
  * - Default mode (proxy token): requires `grantNameOrId`, mints a short-lived ephemeral
  *   `kw_ag_...` grant token tied to that parent grant, starts a loopback proxy for the
