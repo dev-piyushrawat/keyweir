@@ -187,9 +187,13 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
       assert.equal(serialized.includes("kwref://openai"), true);
       assert.equal(serialized.includes(fakeKey), false);
 
-      // Client config sync migrates plaintext key -> vault & backs up original
+      // Client config sync leaves unapproved non-redirectable server unchanged without grant/approval,
+      // and migrates it with explicit pinned raw-run approval + covering grant + encrypted backup
+      // (reusing the matching vault handle imported earlier).
       const cfgPath = path.join(dir, "cursor-mcp.json");
       const leakedGh = ["ghp", "4kL9mN2pQ5rS8tU1vW4xY7zA0bC3dE6fG9hJ"].join("_");
+      vault.setSecret({ name: "github", value: leakedGh, provider: "github" }, "test-master-pass-123");
+      vault.createGrant({ name: "cursor-gh", allowedSecrets: ["github"] }, "test-master-pass-123");
       fs.writeFileSync(
         cfgPath,
         JSON.stringify(
@@ -208,6 +212,21 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         "utf8"
       );
 
+      const skippedRes = syncClientConfig({
+        clientLabel: "Cursor",
+        configPath: cfgPath,
+        serverKey: "mcpServers",
+        vault,
+        adminPassphrase: "test-master-pass-123",
+        migratePlaintext: true,
+        grantName: "cursor-gh",
+        keyweirHome: dir,
+      });
+      assert.equal(skippedRes.migratedSecrets.length, 0);
+      assert.equal(skippedRes.skippedServers.length, 1);
+      assert.match(skippedRes.skippedServers[0]!.reason, /base-URL redirection/i);
+      assert.equal(fs.readFileSync(cfgPath, "utf8").includes(leakedGh), true);
+
       const syncRes = syncClientConfig({
         clientLabel: "Cursor",
         configPath: cfgPath,
@@ -215,15 +234,19 @@ describe("Stage 3: Plugin Bridge, MCP Server & Client Sync", () => {
         vault,
         adminPassphrase: "test-master-pass-123",
         migratePlaintext: true,
+        approveRaw: true,
+        grantName: "cursor-gh",
         keyweirHome: dir,
       });
       assert.equal(syncRes.migratedSecrets.length, 1);
+      assert.equal(syncRes.rawApprovedServers.length, 1);
       assert.ok(syncRes.backupPath && fs.existsSync(syncRes.backupPath));
       const updated = fs.readFileSync(cfgPath, "utf8");
       assert.equal(updated.includes(leakedGh), false);
-      assert.equal(updated.includes("kwref://github_github"), true);
+      assert.equal(updated.includes("kwref://github"), true);
+      assert.equal(updated.includes("--inject-raw"), true);
       assert.equal(updated.includes('"keyweir"'), true);
-      assert.equal(vault.getSecret("github_github")?.value, leakedGh);
+      assert.equal(vault.getSecret("github")?.value, leakedGh);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

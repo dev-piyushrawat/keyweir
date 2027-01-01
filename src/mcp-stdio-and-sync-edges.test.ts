@@ -169,6 +169,30 @@ describe("Audit Phase 5 Regressions: B-L5, B-L6, B-L7, B-L8 & B-L9", () => {
       const keyB = ["sk", "proj", "ExistingKeyB_9qR0sT1uV2wX3yZ4aB5cD6eF"].join("-");
       vault.setSecret({ name: "helper_openai", value: keyA, provider: "openai" }, TEST_PASS);
       vault.setSecret({ name: `helper_openai_${fpC.slice(0, 6)}`, value: keyB, provider: "openai" }, TEST_PASS);
+      const origGetGrant = vault.getGrant.bind(vault);
+      vault.getGrant = (name: string) =>
+        name === "bl7-grant"
+          ? {
+              id: "gr_bl7",
+              name: "bl7-grant",
+              tokenHash: "0".repeat(64),
+              tokenHint: "kw_ag_bl7",
+              allowedSecrets: [`helper_openai_${fpC}`],
+              allowedHosts: [],
+              allowedMethods: ["GET", "POST"],
+              maxRequestsPerMinute: 60,
+              maxRequestsTotal: 0,
+              unlimitedRequests: true,
+              maxBudgetUsd: 0,
+              unlimitedBudget: true,
+              expiresAt: null,
+              revoked: false,
+              requestsUsed: 0,
+              spendUsd: 0,
+              createdAt: new Date().toISOString(),
+              lastUsedAt: null,
+            }
+          : origGetGrant(name);
 
       const cfgPath = path.join(dir, "mcp.json");
       fs.writeFileSync(
@@ -191,6 +215,7 @@ describe("Audit Phase 5 Regressions: B-L5, B-L6, B-L7, B-L8 & B-L9", () => {
         vault,
         adminPassphrase: TEST_PASS,
         migratePlaintext: true,
+        grantName: "bl7-grant",
         keyweirHome: dir,
       });
       assert.equal(syncRes.migratedSecrets.length, 1);

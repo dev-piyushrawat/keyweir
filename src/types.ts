@@ -81,11 +81,26 @@ export type VaultSettings = {
   defaultUiPort: number;
 };
 
+export type RawRunApproval = {
+  id: string;
+  /** SHA-256 hex digest pinning exact command, args array, and envKey->handle bindings. */
+  digest: string;
+  command: string;
+  args: string[];
+  /** Canonical envKey -> normalized vault handle map authorized to receive plaintext keys. */
+  envBindings: Record<string, string>;
+  /** Sorted unique vault handle names covered by this approval. */
+  handles: string[];
+  approvedAt: string;
+};
+
 export type VaultData = {
   vaultId: string;
   secrets: Record<string, SecretEntry>;
   grants: Record<string, AgentGrant>;
   settings: VaultSettings;
+  /** Explicit passphrase-authorized raw-key run approvals (encrypted inside vault.enc.json). */
+  rawRunApprovals?: Record<string, RawRunApproval>;
 };
 
 export type EncryptedVaultEnvelope = {

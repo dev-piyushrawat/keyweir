@@ -129,15 +129,30 @@ This is an example result for that scan, not a guarantee that every workspace wi
 
 ## One-Click AI Client Sync
 
-Automatically detects **Claude Desktop, Claude Code, Cursor, Gemini CLI, Windsurf, and VS Code MCP**, backs up existing configs into `~/.keyweir/backups/`, registers the `keyweir` stdio MCP server, and optionally migrates plaintext API keys inside other MCP servers into `kwref://` handles:
+Automatically detects **Claude Desktop, Claude Code, Cursor, Gemini CLI, Windsurf, and VS Code MCP**, backs up existing configs into `~/.keyweir/backups/`, registers the `keyweir` stdio MCP server, detects old `keyweir run` entries missing `--grant`, and safely migrates plaintext API keys inside other MCP servers:
+
+- **Proxy mode (default when safe):** Used **only** for providers whose base URL can be redirected (`openai`, `anthropic`, `gemini`, `openrouter`, `groq`, `xai`, `deepseek`, `mistral`) when `--grant <name>` covers every migrated handle, no custom `*_BASE_URL` is already set, and no two handles share the same provider base URL.
+- **Programs that need the real key:** Non-redirectable providers (e.g. GitHub, Stripe, Slack, Meshy, custom APIs) require an explicit approval pinned to the **exact command, arguments, and handles** (`keyweir sync --migrate --grant <name> --approve-raw` or `keyweir run approve --env VAR=<handle> -- <cmd> [args...]`, typing the vault passphrase once). **Warning:** this gives that program the real plaintext API key. Any change to the command, arguments, or handles requires re-approval.
+- **Unsafe or uncovered servers:** If no `--grant` is passed, the grant does not cover the migrated handle(s), a secret is under 6 characters in raw mode, or a non-redirectable server is not approved, Keyweir leaves that server **unchanged** and prints why.
 
 ```bash
-# Preview first (no writes)
-npx keyweir sync --migrate --dry-run
+# 1. Import existing keys into the vault (original configs untouched)
+npx keyweir scan --ai-configs --migrate
 
-# Apply with automatic timestamped backups
-npx keyweir sync --migrate
+# 2. Create a grant covering the imported handle(s)
+npx keyweir grant create claude-code --secrets openai
+
+# 3. Preview first (no writes; also flags legacy `keyweir run` entries without --grant)
+npx keyweir sync --migrate --grant claude-code --dry-run
+
+# 4. Apply proxy-mode migration with encrypted backup (reuses matching vault handles)
+npx keyweir sync --migrate --grant claude-code
+
+# Opt in to pinned real-key approval for non-redirectable servers (gives those programs the real key)
+npx keyweir sync --migrate --grant claude-code --approve-raw
 ```
+
+> **Upgrading old `keyweir run` entries:** Entries created by `0.1.x` without `--grant` fail to start in `0.2.0`. Both `keyweir sync` and `keyweir doctor` detect them (including when `--grant` only appears after `--`) and show how to fix them: add `--grant <grant> --env VAR=<handle>` before `--` for redirectable providers, or approve the exact command with `keyweir run approve --env VAR=<handle> -- <cmd> [args...]` and pass `--grant <grant> --env VAR=<handle> --inject-raw`.
 
 ---
 
@@ -195,11 +210,13 @@ When running `keyweir mcp`, agents receive:
 | `keyweir scan [dir] [--ai-configs] [--all] [--json] [--fail-on-leak] [--migrate]` | Detect exposed keys in repos and editor configs |
 | `keyweir grant create <name> --secrets a,b [--hosts h1,h2] [--rpm N] [--max-requests N] [--budget USD] [--ttl 24h]` | Mint a SHA-256-hashed scoped agent token |
 | `keyweir grant list [--json]` / `revoke <id-or-name>` | Inspect or instantaneously revoke grants |
-| `keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]` | Run tool with revocable ephemeral proxy token (raw keys only with `--inject-raw` + typed passphrase) |
+| `keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]` | Run tool with revocable ephemeral proxy token (raw keys require typed passphrase or matching `run approve` pin) |
+| `keyweir run approve --env VAR=handle [--env ...] -- <cmd> [args...]` | Approve an exact command, argument list, and handle set to receive real API key(s) (requires typed passphrase) |
+| `keyweir run approvals [--json]` / `revoke-approval <id-or-sha256>` | List or revoke pinned raw-run approvals |
 | `keyweir proxy [--port 4747]` | Start loopback scoped HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
 | `keyweir mcp [--grant g] [--unscoped] [--bridge file] [--allowed-executables a,b]` | Start stdio JSON-RPC 2.0 MCP server (requires approved bridge manifest) |
-| `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
+| `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--approve-raw] [--dry-run]` | Sync Keyweir into AI editors, flag legacy `keyweir run` entries, and safely migrate MCP keys |
 | `keyweir bridge init --template <name> [--out file] [--force]` | Scaffold a starter bridge manifest |
 | `keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]` | Convert OpenAPI 3.x specs into an MCP bridge |
 | `keyweir bridge validate [file]` | Validate a bridge manifest schema |
@@ -209,7 +226,7 @@ When running `keyweir mcp`, agents receive:
 | `keyweir audit [verify]` | Inspect logs or verify HMAC integrity chain |
 | `keyweir doctor [--json]` | Warn on `KEYWEIR_MASTER_KEY`, `--trust-device`, plaintext device keys, loose permissions, and stuck quotas |
 
-> **Breaking changes in `0.2.0` (unreleased):** `keyweir run` now requires `--grant <name>` and uses revocable ephemeral proxy tokens by default instead of injecting real API keys. Raw key injection (`--inject-raw`), widening vault mutations (`set`, `rm`, `grant create`, `resume`, `scan --migrate`, `sync --migrate`), and bridge approvals require typing the vault passphrase in an interactive terminal (`KEYWEIR_MASTER_KEY` and `--trust-device` are ignored). Bridge manifests and Blender `--python` scripts require SHA-256 approval via `keyweir bridge approve`. See [CHANGELOG.md](CHANGELOG.md) and [docs/isolation.md](docs/isolation.md).
+> **Breaking changes in `0.2.0` (unreleased):** `keyweir run` now requires `--grant <name>` and uses revocable ephemeral proxy tokens by default instead of injecting real API keys. Raw key injection (`--inject-raw`) requires either typing the vault passphrase in an interactive terminal or an explicit approval pinned to the exact command, arguments, and handles (`keyweir run approve`, which gives that program the real plaintext key). `sync --migrate` uses proxy mode only for base-URL-redirectable providers with a covering `--grant`; non-redirectable or uncovered servers are left unchanged unless explicitly approved (`--approve-raw`). Old `keyweir run` entries without `--grant` are flagged by `keyweir sync` and `keyweir doctor`. Widening vault mutations (`set`, `rm`, `grant create`, `resume`, `scan --migrate`, `sync --migrate`), `run approve`, and bridge approvals require typing the vault passphrase in an interactive terminal (`KEYWEIR_MASTER_KEY` and `--trust-device` are ignored). Bridge manifests and Blender `--python` scripts require SHA-256 approval via `keyweir bridge approve`. See [CHANGELOG.md](CHANGELOG.md) and [docs/isolation.md](docs/isolation.md).
 
 ---
 

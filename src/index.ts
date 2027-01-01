@@ -38,6 +38,7 @@ export {
 } from "./vault/providers.js";
 export {
   KeyweirVault,
+  computeRawRunDigest,
   normalizeHandleName,
   validateGrantRecord,
   assertNonNegativeFiniteNumber,
@@ -124,12 +125,16 @@ export {
 export {
   MAX_CLIENT_CONFIG_BYTES,
   detectClients,
+  findLegacyKeyweirRunEntries,
   syncClientConfig,
   resolveUniqueHandle,
   resolveKeyweirCommand,
   type ClientId,
   type DetectedClient,
   type SyncClientResult,
+  type SyncSkippedServer,
+  type SyncRawApprovedServer,
+  type LegacyRunEntry,
   type DetectClientsOptions,
 } from "./sync/clients.js";
 export { KeyweirUiServer, type UiServerOptions } from "./ui/server.js";

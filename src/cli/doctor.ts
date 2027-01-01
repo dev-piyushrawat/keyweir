@@ -10,6 +10,7 @@ import {
 } from "../paths.js";
 import { AuditLogger } from "../vault/audit.js";
 import { isDeviceKeyPlaintext, vaultExists } from "../vault/store.js";
+import { detectClients } from "../sync/clients.js";
 
 export type DoctorStatus = "ok" | "warn" | "fail";
 
@@ -31,7 +32,10 @@ export type DoctorReport = {
  * Runs read-only local security hygiene checks without printing any secret values,
  * passphrases, or grant tokens.
  */
-export function runDoctor(home = getKeyweirHome()): DoctorReport {
+export function runDoctor(
+  home = getKeyweirHome(),
+  options?: { allowedClientRoots?: string[] }
+): DoctorReport {
   const checks: DoctorCheck[] = [];
   const vaultPath = getVaultPath(home);
 
@@ -204,6 +208,28 @@ export function runDoctor(home = getKeyweirHome()): DoctorReport {
       id: "quotas-pending",
       status: "ok",
       message: "No active quota ledger file yet.",
+    });
+  }
+
+  const clientsWithLegacy = detectClients(
+    options?.allowedClientRoots ? { allowedRoots: options.allowedClientRoots } : undefined
+  ).filter((c) => c.exists && c.legacyRunCount > 0);
+  if (clientsWithLegacy.length > 0) {
+    const summary = clientsWithLegacy
+      .map((c) => `${c.label} (${c.legacyRunCount})`)
+      .join(", ");
+    checks.push({
+      id: "legacy-run-entries",
+      status: "warn",
+      message: `Found old \`keyweir run\` MCP entries without \`--grant\` in: ${summary}. They fail to start in v0.2.0.`,
+      remediation:
+        "Run `keyweir sync --dry-run` to list each entry. Add `--grant <grant> --env VAR=<handle>` before `--` for proxy-redirectable providers, or approve the exact command with `keyweir run approve --env VAR=<handle> -- <cmd> [args...]` and add `--inject-raw` for programs that need the real key.",
+    });
+  } else {
+    checks.push({
+      id: "legacy-run-entries",
+      status: "ok",
+      message: "No legacy `keyweir run` entries missing `--grant` detected in AI client configs.",
     });
   }
 

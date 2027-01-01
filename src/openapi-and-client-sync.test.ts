@@ -415,7 +415,11 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
       const backupsDir = path.join(dir, "backups");
       assert.equal(fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).length : 0, 0);
 
-      // 4. Migration with vault + grantName encrypts backup, propagates --grant to wrapped sibling, and preserves unrelated settings/servers.
+      // 4. Migration with vault + grantName encrypts backup, uses proxy mode for redirectable provider,
+      //    leaves unapproved non-redirectable sibling unchanged with a reason, and preserves unrelated settings/servers.
+      vault.setSecret({ name: "oa_openai", value: openaiKey, provider: "openai" }, TEST_PASS);
+      vault.setSecret({ name: "gh_github", value: ghKey, provider: "github" }, TEST_PASS);
+      vault.createGrant({ name: "cursor-agent", allowedSecrets: ["oa_openai", "gh_github"] }, TEST_PASS);
       const migrateCfg = path.join(dir, "migrate-mcp.json");
       const customApiKey = ["custom", "api", "secret", "X7mK9pQ2rS5tU8vW1xY4zA"].join("_");
       const migrateOriginal = JSON.stringify(
@@ -424,6 +428,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
           unrelatedFlag: true,
           mcpServers: {
             untouched: { command: "python", args: ["plain-tool.py"] },
+            oa: { command: "node", args: ["oa.js"], env: { OPENAI_API_KEY: openaiKey } },
             gh: { command: "node", args: ["gh.js"], env: { GITHUB_TOKEN: ghKey } },
             customsvc: { command: "node", args: ["svc.js"], env: { SERVICE_API_KEY: customApiKey } },
           },
@@ -445,6 +450,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
       });
       assert.equal(migRes.backupEncrypted, true);
       assert.ok(migRes.backupPath && fs.existsSync(migRes.backupPath));
+      assert.equal(fs.readFileSync(migRes.backupPath, "utf8").includes(openaiKey), false);
       assert.equal(fs.readFileSync(migRes.backupPath, "utf8").includes(ghKey), false);
       assert.equal(fs.readFileSync(migRes.backupPath, "utf8").includes(customApiKey), false);
 
@@ -453,6 +459,7 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
         unrelatedFlag: boolean;
         mcpServers: {
           untouched: { command: string; args: string[] };
+          oa: { command: string; args: string[]; env: { OPENAI_API_KEY: string } };
           gh: { command: string; args: string[]; env: { GITHUB_TOKEN: string } };
           customsvc: { command: string; args: string[]; env: { SERVICE_API_KEY: string } };
           keyweir: { command: string; args: string[] };
@@ -461,26 +468,55 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
       assert.equal(updated.theme, "midnight");
       assert.equal(updated.unrelatedFlag, true);
       assert.deepEqual(updated.mcpServers.untouched, { command: "python", args: ["plain-tool.py"] });
-      assert.equal(updated.mcpServers.gh.env.GITHUB_TOKEN, "kwref://gh_github");
-      assert.ok(updated.mcpServers.customsvc.env.SERVICE_API_KEY.startsWith("kwref://customsvc_"));
-      assert.ok(updated.mcpServers.gh.args.includes("run"));
-      assert.ok(updated.mcpServers.gh.args.includes("--grant"));
-      assert.ok(updated.mcpServers.gh.args.includes("cursor-agent"));
-      assert.ok(updated.mcpServers.customsvc.args.includes("--grant"));
+      assert.equal(updated.mcpServers.oa.env.OPENAI_API_KEY, "kwref://oa_openai");
+      assert.ok(updated.mcpServers.oa.args.includes("run"));
+      assert.ok(updated.mcpServers.oa.args.includes("--grant"));
+      assert.ok(updated.mcpServers.oa.args.includes("cursor-agent"));
+      assert.ok(updated.mcpServers.oa.args.includes("OPENAI_API_KEY=oa_openai"));
+      assert.equal(updated.mcpServers.oa.args.includes("--inject-raw"), false);
+      // Unapproved non-redirectable servers stay unchanged with reasons reported.
+      assert.equal(updated.mcpServers.gh.env.GITHUB_TOKEN, ghKey);
+      assert.equal(updated.mcpServers.customsvc.env.SERVICE_API_KEY, customApiKey);
+      assert.equal(migRes.skippedServers.length, 2);
       assert.ok(updated.mcpServers.keyweir.args.includes("--grant"));
       assert.ok(updated.mcpServers.keyweir.args.includes("cursor-agent"));
 
       // 5. Failure mid-migration (simulated vault write failure) leaves original client config completely untouched!
+      const openaiKey2 = synthOpenAiKey("7kP4");
       const failCfg = path.join(dir, "fail-mcp.json");
       const failOriginal = JSON.stringify(
         {
           mcpServers: {
-            oa: { command: "node", args: ["oa.js"], env: { OPENAI_API_KEY: openaiKey } },
+            oa2: { command: "node", args: ["oa2.js"], env: { OPENAI_API_KEY: openaiKey2 } },
           },
         },
         null,
         2
       );
+      const origGetGrant = vault.getGrant.bind(vault);
+      vault.getGrant = (name: string) =>
+        name === "cursor-agent-2"
+          ? {
+              id: "gr_bm3_2",
+              name: "cursor-agent-2",
+              tokenHash: "0".repeat(64),
+              tokenHint: "kw_ag_bm3",
+              allowedSecrets: ["oa2_openai"],
+              allowedHosts: [],
+              allowedMethods: ["GET", "POST"],
+              maxRequestsPerMinute: 60,
+              maxRequestsTotal: 0,
+              unlimitedRequests: true,
+              maxBudgetUsd: 0,
+              unlimitedBudget: true,
+              expiresAt: null,
+              revoked: false,
+              requestsUsed: 0,
+              spendUsd: 0,
+              createdAt: new Date().toISOString(),
+              lastUsedAt: null,
+            }
+          : origGetGrant(name);
       fs.writeFileSync(failCfg, failOriginal, "utf8");
       const origSetSecret = vault.setSecret.bind(vault);
       vault.setSecret = () => {
@@ -496,12 +532,14 @@ describe("Audit Phase 4 Regressions: B-M2 (OpenAPI) & B-M3 (Client Sync)", () =>
               vault,
               adminPassphrase: TEST_PASS,
               migratePlaintext: true,
+              grantName: "cursor-agent-2",
               keyweirHome: dir,
             }),
           /left untouched/i
         );
       } finally {
         vault.setSecret = origSetSecret;
+        vault.getGrant = origGetGrant;
       }
       assert.equal(fs.readFileSync(failCfg, "utf8"), failOriginal);
     } finally {

@@ -56,10 +56,20 @@ export const PROVIDER_BASE_URL_ENV: Record<string, { envVar: string; suffix: str
   mistral: { envVar: "MISTRAL_BASE_URL", suffix: "/v1" },
 };
 
-export function proxyUrlForHandle(proxyUrl: string, handle: string, provider: string): string {
-  const entry = Object.hasOwn(PROVIDER_BASE_URL_ENV, provider)
+export function getProviderBaseUrlEnv(
+  provider: string
+): { envVar: string; suffix: string } | undefined {
+  return Object.hasOwn(PROVIDER_BASE_URL_ENV, provider)
     ? PROVIDER_BASE_URL_ENV[provider]
     : undefined;
+}
+
+export function canRedirectProviderBaseUrl(provider: string): boolean {
+  return getProviderBaseUrlEnv(provider) !== undefined;
+}
+
+export function proxyUrlForHandle(proxyUrl: string, handle: string, provider: string): string {
+  const entry = getProviderBaseUrlEnv(provider);
   return `${proxyUrl}/v1/proxy/${encodeURIComponent(handle)}${entry?.suffix ?? ""}`;
 }
 

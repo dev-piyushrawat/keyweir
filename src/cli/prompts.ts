@@ -87,12 +87,16 @@ USAGE
 
   keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]
                                                    Run tool with ephemeral proxy token (no raw keys by default)
+  keyweir run approve --env VAR=handle [--env ...] -- <cmd> [args...]
+                                                   Pin exact command/args/handles to receive real key(s)
+  keyweir run approvals [--json]                   List pinned raw-run approvals
+  keyweir run revoke-approval <id-or-sha256>       Revoke a pinned raw-run approval
   keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start loopback scoped HTTP proxy
   keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
   keyweir mcp --grant <name> [--bridge file] [--allowed-executables a,b]
                                                    Start scoped stdio MCP server (--unscoped to opt out)
 
-  keyweir sync [--client <id>] [--migrate] [--dry-run]
+  keyweir sync [--client <id>] [--grant <name>] [--migrate] [--approve-raw] [--dry-run]
                                                    Wire Keyweir into Claude/Cursor/Gemini/VS Code
   keyweir bridge init --template <name> [--out keyweir.bridge.json] [--force]
                                                    Templates: blender-headless, godot-cli, rest-api, script-runner

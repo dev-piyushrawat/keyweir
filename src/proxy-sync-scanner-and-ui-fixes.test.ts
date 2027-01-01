@@ -24,6 +24,31 @@ describe("Task 5 Review Fixes: R-3 through R-9, R-12 & R-13", () => {
     const dir = makeTempDir("kw-r3-");
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
+      // Stub getGrant to simulate a grant pre-authorizing the two new handles while
+      // testing multi-secret rollback when the second vault.setSecret() throws.
+      vault.getGrant = (name: string) =>
+        name === "r3-grant"
+          ? {
+              id: "gr_r3",
+              name: "r3-grant",
+              tokenHash: "0".repeat(64),
+              tokenHint: "kw_ag_r3",
+              allowedSecrets: ["a_openai", "b_anthropic"],
+              allowedHosts: [],
+              allowedMethods: ["GET", "POST"],
+              maxRequestsPerMinute: 60,
+              maxRequestsTotal: 0,
+              unlimitedRequests: true,
+              maxBudgetUsd: 0,
+              unlimitedBudget: true,
+              expiresAt: null,
+              revoked: false,
+              requestsUsed: 0,
+              spendUsd: 0,
+              createdAt: new Date().toISOString(),
+              lastUsedAt: null,
+            }
+          : undefined;
       const origSet = vault.setSecret.bind(vault);
       let calls = 0;
       vault.setSecret = (opts, pass) => {
@@ -50,6 +75,7 @@ describe("Task 5 Review Fixes: R-3 through R-9, R-12 & R-13", () => {
           vault,
           adminPassphrase: TEST_PASS,
           migratePlaintext: true,
+          grantName: "r3-grant",
           keyweirHome: dir,
         })
       );

@@ -10,6 +10,7 @@ import {
 import {
   KeyweirVault,
   normalizeHandleName,
+  resolvePassphrase,
   vaultExists,
 } from "./vault/store.js";
 import { secretFingerprint } from "./vault/crypto.js";
@@ -309,6 +310,69 @@ async function main(): Promise<void> {
     }
 
     case "run": {
+      if (sub === "approve") {
+        const envBindings = parseEnvBindings(multiFlags.env);
+        if (passthrough.length === 0 || Object.keys(envBindings).length === 0) {
+          throw new Error(
+            "Usage: keyweir run approve --env VAR=handle [--env ...] -- <cmd> [args...]"
+          );
+        }
+        const adminPass = await promptAdminPassphrase(
+          `approving raw key injection for "${passthrough[0]}"`
+        );
+        const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
+        activeSecretsProvider = () => vault.getAllSecretsInternal();
+        const approval = vault.approveRawRun(
+          {
+            command: passthrough[0]!,
+            args: passthrough.slice(1),
+            envBindings,
+          },
+          adminPass
+        );
+        audit.log({
+          kind: "vault_op",
+          detail: `Approved raw-run ${approval.id} for ${approval.command} (handles: ${approval.handles.join(",")})`,
+        });
+        console.error(
+          `[keyweir] WARNING: This approval gives "${approval.command}" (with these exact arguments) the REAL plaintext API key(s) for: ${approval.handles.join(", ")}. Any change to command, arguments, or handles requires re-approval.`
+        );
+        console.log(`Approved raw-run: ${approval.id}`);
+        console.log(`Command : ${approval.command}`);
+        console.log(`Args    : ${JSON.stringify(approval.args)}`);
+        console.log(`Handles : ${approval.handles.join(", ")}`);
+        console.log(`SHA-256 : ${approval.digest}`);
+        return;
+      }
+      if (sub === "approvals") {
+        const vault = await openVaultInteractive((v) => { activeSecretsProvider = () => v.getAllSecretsInternal(); });
+        const list = vault.listRawRunApprovals();
+        if (flags.json) {
+          console.log(JSON.stringify(list, null, 2));
+          return;
+        }
+        if (list.length === 0) {
+          console.log("No raw-run approvals stored.");
+          return;
+        }
+        for (const a of list) {
+          console.log(
+            `${a.id}  handles=[${a.handles.join(",")}]  ${a.command} ${JSON.stringify(a.args)}`
+          );
+        }
+        return;
+      }
+      if (sub === "revoke-approval") {
+        const target = positionals[0];
+        if (!target) throw new Error("Usage: keyweir run revoke-approval <id-or-sha256>");
+        const vault = await openVaultInteractive((v) => { activeSecretsProvider = () => v.getAllSecretsInternal(); });
+        if (!vault.revokeRawRunApproval(target)) {
+          throw new Error(`No raw-run approval found for "${target}".`);
+        }
+        audit.log({ kind: "vault_op", detail: `Revoked raw-run approval ${target}` });
+        console.log(`Revoked raw-run approval "${target}".`);
+        return;
+      }
       if (passthrough.length === 0) {
         throw new Error("Usage: keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]");
       }
@@ -324,12 +388,37 @@ async function main(): Promise<void> {
       let vault: KeyweirVault;
       let adminPassphrase: string | undefined;
       if (injectRaw) {
-        adminPassphrase = await promptAdminPassphrase("raw secret injection (--inject-raw)");
-        vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPassphrase });
-        activeSecretsProvider = () => vault.getAllSecretsInternal();
-        console.error(
-          "[keyweir] WARNING: --inject-raw places real plaintext API key(s) into the child process environment. Output scrubbing only catches accidental leaks, not deliberate exfiltration."
-        );
+        let approved = null;
+        if (!allowShort && Object.keys(envBindings).length > 0 && vaultExists(home)) {
+          const unlockPass = resolvePassphrase(undefined, home);
+          if (unlockPass) {
+            const candidate = KeyweirVault.open({ home, passphrase: unlockPass });
+            const hit = candidate.findRawRunApproval({
+              command: passthrough[0]!,
+              args: passthrough.slice(1),
+              envBindings,
+            });
+            if (hit) {
+              vault = candidate;
+              approved = hit;
+              activeSecretsProvider = () => vault.getAllSecretsInternal();
+              console.error(
+                `[keyweir] WARNING: approved raw-run (${hit.id}) gives "${passthrough[0]}" the REAL plaintext API key(s) for: ${hit.handles.join(", ")}. Any change to command, arguments, or handles requires re-approval.`
+              );
+            }
+          }
+        }
+        if (!approved) {
+          adminPassphrase = await promptAdminPassphrase(
+            "raw secret injection (--inject-raw; or pin exact command/args/handles once with `keyweir run approve`)"
+          );
+          vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPassphrase });
+          activeSecretsProvider = () => vault.getAllSecretsInternal();
+          console.error(
+            "[keyweir] WARNING: --inject-raw places real plaintext API key(s) into the child process environment. Output scrubbing only catches accidental leaks, not deliberate exfiltration."
+          );
+        }
+        vault = vault!;
       } else {
         vault = await openVaultInteractive((v) => { activeSecretsProvider = () => v.getAllSecretsInternal(); });
       }
@@ -344,6 +433,7 @@ async function main(): Promise<void> {
         injectRaw,
         adminPassphrase,
         allowUnscrubbableShortSecret: allowShort,
+        stdin: process.stdin,
         stdout: process.stdout,
         stderr: process.stderr,
       });
@@ -423,12 +513,30 @@ async function main(): Promise<void> {
     case "sync": {
       const dryRun = Boolean(flags["dry-run"]);
       const migrate = Boolean(flags.migrate);
+      const approveRaw = Boolean(flags["approve-raw"]);
+      if (approveRaw && !migrate) {
+        throw new Error("`--approve-raw` requires `--migrate`.");
+      }
       let adminPass: string | undefined;
       let vault: KeyweirVault | undefined;
       if (migrate && !dryRun) {
-        adminPass = await promptAdminPassphrase("migrating secrets into the vault");
+        adminPass = await promptAdminPassphrase(
+          approveRaw
+            ? "migrating secrets and approving raw-key execution"
+            : "migrating secrets into the vault"
+        );
         vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
         activeSecretsProvider = () => vault!.getAllSecretsInternal();
+      } else if (migrate && dryRun && vaultExists(home)) {
+        const dryPass = resolvePassphrase(undefined, home);
+        if (dryPass) {
+          vault = KeyweirVault.open({ home, passphrase: dryPass });
+          activeSecretsProvider = () => vault!.getAllSecretsInternal();
+        } else {
+          console.error(
+            "Warning: dry run could not unlock the vault non-interactively; per-server grant coverage and raw-run approval checks were skipped."
+          );
+        }
       }
       const clients = detectClients();
       const targetFilter = typeof flags.client === "string" ? flags.client.toLowerCase() : null;
@@ -451,14 +559,26 @@ async function main(): Promise<void> {
           vault,
           adminPassphrase: adminPass,
           migratePlaintext: migrate,
+          approveRaw,
           dryRun,
           grantName: typeof flags.grant === "string" ? flags.grant : undefined,
           bridgePath: typeof flags.bridge === "string" ? flags.bridge : undefined,
           keyweirHome: home,
         });
         console.log(
-          `${dryRun ? "[DRY-RUN] " : ""}${res.client}: registered keyweir MCP (${res.migratedSecrets.length} secret(s) migrated)${res.backupPath ? ` [backup${res.backupEncrypted ? " encrypted" : ""}: ${res.backupPath}]` : ""}`
+          `${dryRun ? "[DRY-RUN] " : ""}${res.client}: registered keyweir MCP (${res.migratedSecrets.length} secret(s) migrated, ${res.skippedServers.length} server(s) left unchanged)${res.backupPath ? ` [backup${res.backupEncrypted ? " encrypted" : ""}: ${res.backupPath}]` : ""}`
         );
+        for (const r of res.rawApprovedServers) {
+          console.error(
+            `WARNING (${res.client} / ${r.serverName}): ${r.newlyApproved ? (dryRun ? "would approve" : "approved") : "using existing approval"} raw-key injection${r.approvalId ? ` (${r.approvalId})` : ""}. This gives "${r.command}" the REAL plaintext API key(s) for: ${r.handles.join(", ")}. Any change to command, arguments, or handles requires re-approval.`
+          );
+        }
+        for (const s of res.skippedServers) {
+          console.error(`Skipped (${res.client} / ${s.serverName}): ${s.reason}`);
+        }
+        for (const leg of res.legacyRunEntries) {
+          console.error(`Legacy entry (${res.client}): ${leg.message}`);
+        }
         if (res.warning) {
           console.error(`Warning: ${res.warning}`);
         }

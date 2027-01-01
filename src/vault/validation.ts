@@ -201,4 +201,40 @@ export function validateVaultData(data: unknown): asserts data is VaultData {
     }
     validateGrantRecord(grant, k);
   }
+  if (d.rawRunApprovals !== undefined) {
+    if (!d.rawRunApprovals || typeof d.rawRunApprovals !== "object" || Array.isArray(d.rawRunApprovals)) {
+      throw new Error("Malformed vault payload: rawRunApprovals must be an object.");
+    }
+    for (const [k, raw] of Object.entries(d.rawRunApprovals as Record<string, unknown>)) {
+      if (FORBIDDEN_HANDLE_NAMES.has(k.toLowerCase())) {
+        throw new Error(`Reserved prototype key "${k}" is forbidden in rawRunApprovals.`);
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(`Malformed rawRunApproval entry "${k}".`);
+      }
+      const r = raw as Record<string, unknown>;
+      if (
+        typeof r.id !== "string" ||
+        !r.id ||
+        typeof r.digest !== "string" ||
+        !/^[0-9a-f]{64}$/i.test(r.digest) ||
+        typeof r.command !== "string" ||
+        !r.command ||
+        !Array.isArray(r.args) ||
+        r.args.some((a) => typeof a !== "string") ||
+        !r.envBindings ||
+        typeof r.envBindings !== "object" ||
+        Array.isArray(r.envBindings) ||
+        Object.entries(r.envBindings as Record<string, unknown>).some(
+          ([ek, hv]) => !ek || typeof hv !== "string" || !hv
+        ) ||
+        !Array.isArray(r.handles) ||
+        r.handles.some((h) => typeof h !== "string" || !h) ||
+        typeof r.approvedAt !== "string" ||
+        Number.isNaN(new Date(r.approvedAt).getTime())
+      ) {
+        throw new Error(`Malformed rawRunApproval fields on "${k}".`);
+      }
+    }
+  }
 }

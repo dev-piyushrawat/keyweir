@@ -13,6 +13,7 @@ import type {
   AuthInjection,
   EncryptedVaultEnvelope,
   MaskedSecret,
+  RawRunApproval,
   SecretEntry,
   TokenPricing,
   VaultData,
@@ -51,6 +52,68 @@ import {
   validateVaultData,
   type GrantLimitInput,
 } from "./validation.js";
+
+export function computeRawRunDigest(input: {
+  command: string;
+  args: string[];
+  envBindings: Record<string, string>;
+}): string {
+  const sortedEntries = Object.entries(input.envBindings)
+    .map(([k, v]) => [k, normalizeHandleName(v)] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return sha256Hex(
+    JSON.stringify({
+      v: 1,
+      command: input.command,
+      args: input.args,
+      envBindings: sortedEntries,
+    })
+  );
+}
+
+const RESERVED_RAW_ENV_KEYS = new Set(["KEYWEIR_MASTER_KEY", "KEYWEIR_HOME"]);
+
+function canonicalizeRawEnvBindings(raw: Record<string, string>): {
+  envBindings: Record<string, string>;
+  handles: string[];
+} {
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    throw new Error("At least one --env VAR=handle binding is required for raw-run approval.");
+  }
+  const envBindings: Record<string, string> = {};
+  const handleSet = new Set<string>();
+  for (const [envKey, rawHandle] of entries.sort(([a], [b]) => a.localeCompare(b))) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
+      throw new Error(`Invalid environment variable name "${envKey}" in raw-run approval.`);
+    }
+    if (RESERVED_RAW_ENV_KEYS.has(envKey.toUpperCase())) {
+      throw new Error(`Refusing to approve secret binding into reserved variable "${envKey}".`);
+    }
+    const handle = normalizeHandleName(rawHandle);
+    envBindings[envKey] = handle;
+    handleSet.add(handle);
+  }
+  return { envBindings, handles: [...handleSet].sort() };
+}
+
+function exactStringArrayEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function exactBindingMapEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  if (!exactStringArrayEqual(ka, kb)) return false;
+  for (const k of ka) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
 
 export {
   isDeviceKeyPlaintext,
@@ -832,6 +895,121 @@ export class KeyweirVault {
     if (trustDevice) {
       saveDeviceKey(newPassphrase, this.home);
     }
+  }
+
+  /**
+   * Explicitly pins a `(command, args, envBindings)` tuple inside the encrypted vault
+   * so that exact program can receive its bound real API key(s) without re-typing the
+   * passphrase on every launch. Any change to command, arguments, or handles changes
+   * the SHA-256 digest and requires re-approval.
+   */
+  approveRawRun(
+    opts: { command: string; args: string[]; envBindings: Record<string, string> },
+    adminPassphrase: string
+  ): RawRunApproval {
+    this.assertAdminPassphrase(
+      adminPassphrase,
+      `approving raw key injection for "${opts.command}"`
+    );
+    if (!opts.command || typeof opts.command !== "string" || !opts.command.trim()) {
+      throw new Error("Command must not be empty for raw-run approval.");
+    }
+    if (!Array.isArray(opts.args) || opts.args.some((a) => typeof a !== "string")) {
+      throw new Error("Command args must be an array of strings for raw-run approval.");
+    }
+    const { envBindings, handles } = canonicalizeRawEnvBindings(opts.envBindings);
+    const argsCopy = [...opts.args];
+    const digest = computeRawRunDigest({ command: opts.command, args: argsCopy, envBindings });
+    const id = `raw_${digest.slice(0, 16)}`;
+    const entry: RawRunApproval = {
+      id,
+      digest,
+      command: opts.command,
+      args: argsCopy,
+      envBindings,
+      handles,
+      approvedAt: new Date().toISOString(),
+    };
+    return this.mutateLocked(() => {
+      this.data.rawRunApprovals ??= {};
+      this.data.rawRunApprovals[id] = entry;
+      return { ...entry, args: [...entry.args], envBindings: { ...entry.envBindings }, handles: [...entry.handles] };
+    });
+  }
+
+  /**
+   * Returns a matching raw-run approval only when command, args, and env bindings
+   * match byte-for-byte. Returns `null` on any mismatch or malformed input.
+   */
+  findRawRunApproval(opts: {
+    command: string;
+    args: string[];
+    envBindings: Record<string, string>;
+  }): RawRunApproval | null {
+    if (!opts.command || !Array.isArray(opts.args) || opts.args.some((a) => typeof a !== "string")) {
+      return null;
+    }
+    let canonical: { envBindings: Record<string, string>; handles: string[] };
+    let digest: string;
+    try {
+      canonical = canonicalizeRawEnvBindings(opts.envBindings);
+      digest = computeRawRunDigest({
+        command: opts.command,
+        args: opts.args,
+        envBindings: canonical.envBindings,
+      });
+    } catch {
+      return null;
+    }
+    this.reloadIfChanged();
+    const map = this.data.rawRunApprovals;
+    if (!map) return null;
+    for (const entry of Object.values(map)) {
+      if (
+        timingSafeEqualStr(entry.digest, digest) &&
+        entry.command === opts.command &&
+        exactStringArrayEqual(entry.args, opts.args) &&
+        exactBindingMapEqual(entry.envBindings, canonical.envBindings)
+      ) {
+        return {
+          ...entry,
+          args: [...entry.args],
+          envBindings: { ...entry.envBindings },
+          handles: [...entry.handles],
+        };
+      }
+    }
+    return null;
+  }
+
+  listRawRunApprovals(): RawRunApproval[] {
+    this.reloadIfChanged();
+    const map = this.data.rawRunApprovals;
+    if (!map) return [];
+    return Object.values(map)
+      .map((entry) => ({
+        ...entry,
+        args: [...entry.args],
+        envBindings: { ...entry.envBindings },
+        handles: [...entry.handles],
+      }))
+      .sort((a, b) => a.command.localeCompare(b.command) || a.id.localeCompare(b.id));
+  }
+
+  revokeRawRunApproval(idOrDigest: string): boolean {
+    const target = idOrDigest.trim().toLowerCase();
+    if (!target) return false;
+    return this.mutateLocked(() => {
+      const map = this.data.rawRunApprovals;
+      if (!map) return false;
+      for (const [k, entry] of Object.entries(map)) {
+        if (entry.id.toLowerCase() === target || entry.digest.toLowerCase() === target) {
+          delete map[k];
+          return true;
+        }
+      }
+      return false;
+    });
   }
 
   exportBackupPath(): string {
