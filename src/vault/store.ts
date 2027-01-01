@@ -37,6 +37,7 @@ import {
 import { inferProvider } from "./providers.js";
 import { withFileLock } from "./lock.js";
 import { assertValidHostPattern } from "../security/netguard.js";
+import { matchesKnownSecretPattern } from "../security/scrub.js";
 
 const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const FORBIDDEN_HANDLE_NAMES = new Set([
@@ -56,7 +57,13 @@ const FORBIDDEN_HANDLE_NAMES = new Set([
  * (like `/` or spaces) and JS prototype property names (M-8, N-L1).
  */
 export function normalizeHandleName(raw: string): string {
-  const cleaned = raw.trim().replace(/^kwref:\/\//i, "").toLowerCase();
+  const rawNoPrefix = raw.trim().replace(/^kwref:\/\//i, "");
+  if (matchesKnownSecretPattern(rawNoPrefix)) {
+    throw new Error(
+      'Refusing to use a secret-shaped value as a handle name (value redacted). Pass a logical handle name such as "openai" or "github".'
+    );
+  }
+  const cleaned = rawNoPrefix.toLowerCase();
   if (!cleaned || !HANDLE_REGEX.test(cleaned) || FORBIDDEN_HANDLE_NAMES.has(cleaned)) {
     throw new Error(
       `Invalid secret handle name: "${raw}". Use 1-64 characters matching [a-z0-9][a-z0-9._-]* (no slashes, spaces, or reserved prototype names).`

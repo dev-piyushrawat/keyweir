@@ -40,6 +40,48 @@ const KNOWN_KEY_REGEXES: Array<{ label: string; regex: RegExp }> = [
   { label: "keyweir_grant", regex: /kw_ag_[A-Za-z0-9_-]{16,}/g },
 ];
 
+/**
+ * Returns true if `value` contains any known provider or Keyweir grant secret format.
+ * Reused by CLI error redaction and handle validation (EXT-7).
+ */
+export function matchesKnownSecretPattern(value: string): boolean {
+  if (!value) return false;
+  for (const { regex } of KNOWN_KEY_REGEXES) {
+    regex.lastIndex = 0;
+    if (regex.test(value)) {
+      regex.lastIndex = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Scrubs an arbitrary error message against live vault secrets (when available)
+ * and known secret token patterns, falling back to `fallback` if scrubbing fails.
+ */
+export function scrubErrorText(
+  raw: unknown,
+  getSecrets?: () => SecretEntry[],
+  fallback = "Operation failed."
+): string {
+  try {
+    const msg = raw instanceof Error ? raw.message : typeof raw === "string" ? raw : fallback;
+    let secrets: SecretEntry[] = [];
+    if (getSecrets) {
+      try {
+        secrets = getSecrets();
+      } catch {
+        // Still scrub known provider/grant token patterns even if vault cannot be read.
+        secrets = [];
+      }
+    }
+    return new SecretScrubber(secrets).scrub(msg).text;
+  } catch {
+    return fallback;
+  }
+}
+
 // Minimum streaming holdback for known-prefix provider key regexes (H-5).
 const KNOWN_KEY_TAIL_FLOOR = 512;
 // Bounded sliding holdback ceiling for streaming scrubbing (H-5, FA-M6).

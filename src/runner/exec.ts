@@ -9,7 +9,7 @@ import {
   RateLimiter,
   type QuotaReservationHandle,
 } from "../proxy/policy.js";
-import { StreamingScrubber } from "../security/scrub.js";
+import { StreamingScrubber, matchesKnownSecretPattern } from "../security/scrub.js";
 import type { SecretEntry } from "../types.js";
 
 /** Default per-stream (stdout / stderr) in-memory capture ceiling for `runWithVault()` (1 MiB). */
@@ -247,7 +247,13 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
 
   for (const [envKey, envVal] of refSources) {
     if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
-      const handle = envVal.slice(HANDLE_PREFIX.length).trim().toLowerCase();
+      const rawHandle = envVal.slice(HANDLE_PREFIX.length).trim();
+      if (matchesKnownSecretPattern(rawHandle)) {
+        throw new Error(
+          `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted).`
+        );
+      }
+      const handle = rawHandle.toLowerCase();
       if (allowedSet && !allowedSet.has(handle)) {
         opts.audit.log({
           kind: "exec_blocked",
@@ -273,7 +279,13 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     if (FORBIDDEN_PARENT_ENV_KEYS.has(envKey.toUpperCase())) {
       throw new Error(`Refusing to bind secret into reserved Keyweir variable "${envKey}".`);
     }
-    const handle = handleRaw.replace(/^kwref:\/\//i, "").trim().toLowerCase();
+    const rawHandle = handleRaw.replace(/^kwref:\/\//i, "").trim();
+    if (matchesKnownSecretPattern(rawHandle)) {
+      throw new Error(
+        `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted; pass a handle name, not a raw secret).`
+      );
+    }
+    const handle = rawHandle.toLowerCase();
     if (allowedSet && !allowedSet.has(handle)) {
       opts.audit.log({
         kind: "exec_blocked",

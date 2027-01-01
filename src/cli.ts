@@ -26,6 +26,10 @@ import {
 import { BridgeRunner, loadBridgeManifest } from "./bridge/runner.js";
 import { detectClients, resolveUniqueHandle, syncClientConfig } from "./sync/clients.js";
 import { atomicWriteFile } from "./vault/crypto.js";
+import { matchesKnownSecretPattern, scrubErrorText } from "./security/scrub.js";
+import type { SecretEntry } from "./types.js";
+
+let activeSecretsProvider: (() => SecretEntry[]) | undefined;
 
 type CommandFlagSpec = {
   valueFlags?: readonly string[];
@@ -231,7 +235,9 @@ async function openVaultInteractive(): Promise<KeyweirVault> {
     }
     pass = await promptLine("Keyweir master passphrase: ", true);
   }
-  return KeyweirVault.open({ home, passphrase: pass });
+  const vault = KeyweirVault.open({ home, passphrase: pass });
+  activeSecretsProvider = () => vault.getAllSecretsInternal();
+  return vault;
 }
 
 function printHelp(): void {
@@ -642,6 +648,9 @@ async function main(): Promise<void> {
       if (sub === "revoke") {
         const target = positionals[0];
         if (!target) throw new Error("Usage: keyweir grant revoke <id-or-name>");
+        if (matchesKnownSecretPattern(target)) {
+          throw new Error("Grant not found (value redacted; pass a grant name or ID, not a raw secret).");
+        }
         const vault = await openVaultInteractive();
         if (!vault.revokeGrant(target)) throw new Error(`Grant "${target}" not found.`);
         audit.log({ kind: "grant_op", detail: `Revoked grant ${target}` });
@@ -891,6 +900,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(`Error: ${scrubErrorText(err, activeSecretsProvider, "Command failed.")}`);
   process.exitCode = 1;
 });
