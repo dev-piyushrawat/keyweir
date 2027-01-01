@@ -56,7 +56,7 @@ To get genuine credential isolation, run the **Keyweir vault and loopback proxy 
 
    ```bash
    OPENAI_BASE_URL=http://127.0.0.1:4747/v1/proxy/openai/v1 \
-   OPENAI_API_KEY=kw_ag_PASTE_SCOPED_TOKEN_HERE \
+   OPENAI_API_KEY="kw_ag_<YOUR_SCOPED_TOKEN>" \
    my-ai-agent
    ```
 
@@ -101,7 +101,7 @@ Use a second Standard macOS user account (e.g., `keyweir-vault` created in *Syst
 
    ```powershell
    $env:OPENAI_BASE_URL = "http://127.0.0.1:4747/v1/proxy/openai/v1"
-   $env:OPENAI_API_KEY  = "kw_ag_PASTE_SCOPED_TOKEN_HERE"
+   $env:OPENAI_API_KEY  = "kw_ag_<YOUR_SCOPED_TOKEN>"
    ```
 
 ---
