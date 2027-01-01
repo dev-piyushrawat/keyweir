@@ -119,10 +119,6 @@ export function extractGrantTokenFromRequest(
       return v.trim();
     }
   }
-  const qKey = urlObj.searchParams.get("key");
-  if (qKey && qKey.startsWith(GRANT_TOKEN_PREFIX)) {
-    return qKey.trim();
-  }
   return null;
 }
 
@@ -339,6 +335,18 @@ export class KeyweirProxyServer {
         }
         secretName = decodeURIComponent(m[1]!).toLowerCase();
         const restPath = m[2] || "/";
+        // Check kill switch and grant auth BEFORE handle lookup to prevent unauthenticated handle enumeration (R-7).
+        const preSettings = this.opts.vault.getSettings();
+        if (preSettings.killSwitch) {
+          sendJson(res, 503, {
+            error: `Global emergency kill switch is active${preSettings.killSwitchReason ? `: ${preSettings.killSwitchReason}` : "."}`,
+          });
+          return;
+        }
+        if (!grant) {
+          sendJson(res, 401, { error: "Missing or invalid Keyweir agent grant token." });
+          return;
+        }
         const secret = this.opts.vault.getSecret(secretName);
         if (!secret) {
           this.emitAudit({
@@ -494,7 +502,9 @@ export class KeyweirProxyServer {
         try {
           body = await readRequestBody(req);
         } catch (err) {
-          sendJson(res, 413, { error: err instanceof Error ? err.message : "Body too large." });
+          const msg = err instanceof Error ? err.message : "Failed to read request body.";
+          const status = /too large|exceeded/i.test(msg) ? 413 : 400;
+          sendJson(res, status, { error: msg });
           return;
         }
       }
