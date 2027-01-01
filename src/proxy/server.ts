@@ -35,108 +35,14 @@ import {
   evaluateGrantPolicy,
 } from "./policy.js";
 
-function readRequestBody(req: http.IncomingMessage, maxBytes = 15 * 1024 * 1024): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const contentLengthRaw = req.headers["content-length"];
-    if (typeof contentLengthRaw === "string") {
-      const declared = Number.parseInt(contentLengthRaw, 10);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        req.destroy();
-        reject(new Error(`Request body Content-Length (${declared}) exceeded limit (${maxBytes} bytes).`));
-        return;
-      }
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let settled = false;
-    const finish = (err?: Error, buf?: Buffer) => {
-      if (settled) return;
-      settled = true;
-      req.off("close", onClose);
-      if (err) reject(err);
-      else resolve(buf ?? Buffer.alloc(0));
-    };
-    const onClose = () => {
-      if (!req.complete) {
-        finish(new Error("Client disconnected before request body completed."));
-      }
-    };
-    req.once("close", onClose);
-    req.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      total += chunk.byteLength;
-      if (total > maxBytes) {
-        req.destroy();
-        finish(new Error(`Request body exceeded limit (${maxBytes} bytes).`));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.once("end", () => finish(undefined, Buffer.concat(chunks)));
-    req.once("error", (err) => finish(err));
-  });
-}
+import {
+  extractGrantTokenFromRequest,
+  readRequestBody,
+  sendJson,
+  type ProxyServerOptions,
+} from "./http-utils.js";
 
-export type ProxyServerOptions = {
-  vault: KeyweirVault;
-  audit: AuditLogger;
-  port?: number;
-  host?: string;
-  onEvent?: (event: AuditEvent) => void;
-  /** Strictly disabled by default (H-3). Set true only if operator explicitly trusts relay header overrides. */
-  allowRelayInjectOverride?: boolean;
-  /** If true, fail closed whenever conservative preflight reserve exceeds remaining budget (N-H2). */
-  strictBudget?: boolean;
-  /** Strictly for automated local unit tests using mock HTTP servers on localhost. */
-  allowPrivateForTests?: boolean;
-  allowHttpForTests?: boolean;
-  /** Strictly for automated tests exercising `/v1/relay` against ephemeral loopback ports (N-M8). */
-  allowRelayCustomPortsForTests?: boolean;
-  /** Strictly for automated DNS-rebinding regression tests. */
-  lookupForTests?: (hostname: string) => Promise<ResolvedDnsRecord[]>;
-  /** Optional base URL overrides per secret name strictly for tests. */
-  upstreamOverridesForTests?: Record<string, string>;
-};
-
-export function extractGrantTokenFromRequest(
-  req: http.IncomingMessage,
-  urlObj: URL
-): string | null {
-  const explicit = req.headers["x-keyweir-grant"];
-  if (typeof explicit === "string" && explicit.startsWith(GRANT_TOKEN_PREFIX)) {
-    return explicit.trim();
-  }
-  const auth = req.headers.authorization;
-  if (typeof auth === "string") {
-    const m = auth.match(/^(?:Bearer|Token|Bot)\s+(.+)$/i);
-    if (m?.[1]?.trim().startsWith(GRANT_TOKEN_PREFIX)) {
-      return m[1].trim();
-    }
-  }
-  for (const h of ["x-api-key", "x-goog-api-key", "xi-api-key"]) {
-    const v = req.headers[h];
-    if (typeof v === "string" && v.trim().startsWith(GRANT_TOKEN_PREFIX)) {
-      return v.trim();
-    }
-  }
-  const qKey = urlObj.searchParams.get("key");
-  if (qKey && qKey.startsWith(GRANT_TOKEN_PREFIX)) {
-    return qKey.trim();
-  }
-  return null;
-}
-
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
-  if (res.destroyed || res.writableEnded) return;
-  const raw = JSON.stringify(body);
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(raw),
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-  });
-  res.end(raw);
-}
+export { extractGrantTokenFromRequest, type ProxyServerOptions };
 
 export class KeyweirProxyServer {
   private readonly opts: ProxyServerOptions;
@@ -339,6 +245,18 @@ export class KeyweirProxyServer {
         }
         secretName = decodeURIComponent(m[1]!).toLowerCase();
         const restPath = m[2] || "/";
+        // Check kill switch and grant auth BEFORE handle lookup to prevent unauthenticated handle enumeration (R-7).
+        const preSettings = this.opts.vault.getSettings();
+        if (preSettings.killSwitch) {
+          sendJson(res, 503, {
+            error: `Global emergency kill switch is active${preSettings.killSwitchReason ? `: ${preSettings.killSwitchReason}` : "."}`,
+          });
+          return;
+        }
+        if (!grant) {
+          sendJson(res, 401, { error: "Missing or invalid Keyweir agent grant token." });
+          return;
+        }
         const secret = this.opts.vault.getSecret(secretName);
         if (!secret) {
           this.emitAudit({
@@ -386,11 +304,14 @@ export class KeyweirProxyServer {
     }
 
     const secret = this.opts.vault.getSecret(secretName);
+    const parentGrant =
+      grant?.parentGrantId ? (this.opts.vault.getGrant(grant.parentGrantId) ?? null) : null;
     let decision;
     try {
       decision = evaluateGrantPolicy({
         settings: this.opts.vault.getSettings(),
         grant,
+        parentGrant,
         secret,
         secretName,
         targetHost: targetUrl.hostname.toLowerCase(),
@@ -491,7 +412,9 @@ export class KeyweirProxyServer {
         try {
           body = await readRequestBody(req);
         } catch (err) {
-          sendJson(res, 413, { error: err instanceof Error ? err.message : "Body too large." });
+          const msg = err instanceof Error ? err.message : "Failed to read request body.";
+          const status = /too large|exceeded/i.test(msg) ? 413 : 400;
+          sendJson(res, status, { error: msg });
           return;
         }
       }
@@ -1109,3 +1032,4 @@ export class KeyweirProxyServer {
     }
   }
 }
+

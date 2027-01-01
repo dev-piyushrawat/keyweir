@@ -1,13 +1,14 @@
 {
   "version": 1,
   "name": "blender-studio-bridge",
-  "description": "Safe headless Blender CLI bridge for inspecting, validating, and converting 3D assets with zero shell injection and workspace confinement.",
+  "description": "Headless Blender CLI bridge for inspecting and converting 3D assets. Runs trusted code with the current OS user's permissions (not sandboxed); scripts and manifests require SHA-256 approval via `keyweir bridge approve`.",
   "category": "3d",
   "workspaceRoot": ".",
   "tools": [
     {
       "name": "blender_run_script",
-      "description": "Runs a trusted Python script inside Blender in background mode on a workspace .blend file.",
+      "description": "Runs an approved Python script (pinned by SHA-256) inside Blender in background mode with --factory-startup and --disable-autoexec. Executes trusted code as the current OS user (not sandboxed).",
+      "requireConfirm": true,
       "params": {
         "blendFile": {
           "type": "path",
@@ -17,7 +18,7 @@
         },
         "scriptFile": {
           "type": "path",
-          "description": "Relative path to the bpy Python script inside the workspace.",
+          "description": "Relative path to the approved bpy Python script inside the workspace.",
           "required": true,
           "mustStayInside": true
         }
@@ -25,7 +26,7 @@
       "action": {
         "kind": "command",
         "executable": "blender",
-        "args": ["--background", "{{blendFile}}", "--python", "{{scriptFile}}"],
+        "args": ["--background", "--factory-startup", "--disable-autoexec", "{{blendFile}}", "--python", "{{scriptFile}}"],
         "timeoutMs": 120000
       },
       "maxPerMinute": 12

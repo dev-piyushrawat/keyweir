@@ -1,12 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import {
   DEFAULT_PROXY_PORT,
   DEFAULT_UI_PORT,
   GRANT_TOKEN_PREFIX,
-  getDeviceKeyPath,
   getKeyweirHome,
   getVaultPath,
 } from "../paths.js";
@@ -37,33 +35,33 @@ import {
 import { inferProvider } from "./providers.js";
 import { withFileLock } from "./lock.js";
 import { assertValidHostPattern } from "../security/netguard.js";
+import {
+  isDeviceKeyPlaintext,
+  readDeviceKey,
+  resolvePassphrase,
+  saveDeviceKey,
+} from "./device-key.js";
+import {
+  MAX_SAFE_BUDGET_USD,
+  MAX_SAFE_TTL_SECONDS,
+  assertNonNegativeFiniteNumber,
+  normalizeHandleName,
+  parseGrantLimit,
+  validateGrantRecord,
+  validateVaultData,
+  type GrantLimitInput,
+} from "./validation.js";
 
-const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const FORBIDDEN_HANDLE_NAMES = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-  "tostring",
-  "valueof",
-  "tolocalestring",
-  "hasownproperty",
-  "isprototypeof",
-  "propertyisenumerable",
-]);
-
-/**
- * Validates and canonicalizes a handle name strictly — rejects invalid characters
- * (like `/` or spaces) and JS prototype property names (M-8, N-L1).
- */
-export function normalizeHandleName(raw: string): string {
-  const cleaned = raw.trim().replace(/^kwref:\/\//i, "").toLowerCase();
-  if (!cleaned || !HANDLE_REGEX.test(cleaned) || FORBIDDEN_HANDLE_NAMES.has(cleaned)) {
-    throw new Error(
-      `Invalid secret handle name: "${raw}". Use 1-64 characters matching [a-z0-9][a-z0-9._-]* (no slashes, spaces, or reserved prototype names).`
-    );
-  }
-  return cleaned;
-}
+export {
+  isDeviceKeyPlaintext,
+  readDeviceKey,
+  resolvePassphrase,
+  saveDeviceKey,
+  assertNonNegativeFiniteNumber,
+  normalizeHandleName,
+  validateGrantRecord,
+  type GrantLimitInput,
+};
 
 export function createEmptyVault(): VaultData {
   return {
@@ -82,170 +80,6 @@ export function vaultExists(home = getKeyweirHome()): boolean {
   return fs.existsSync(getVaultPath(home));
 }
 
-const DPAPI_PREFIX = "dpapi:";
-const KEYCHAIN_PREFIX = "keychain:";
-const PLAINTEXT_DEVICE_PREFIX = "plain:";
-
-function getWindowsPowerShellPath(): string {
-  const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
-  return path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-}
-
-function dpapiProtect(plaintext: string): string {
-  const psPath = getWindowsPowerShellPath();
-  const script =
-    "Add-Type -AssemblyName System.Security;" +
-    "$s = [Console]::In.ReadToEnd();" +
-    "$b = [System.Text.Encoding]::UTF8.GetBytes($s);" +
-    "$e = [System.Security.Cryptography.ProtectedData]::Protect($b, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);" +
-    "[Console]::Out.Write([Convert]::ToBase64String($e))";
-  return execFileSync(psPath, ["-NoProfile", "-NonInteractive", "-Command", script], {
-    input: plaintext,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-    timeout: 8000,
-    windowsHide: true,
-  }).trim();
-}
-
-function dpapiUnprotect(b64: string): string {
-  const psPath = getWindowsPowerShellPath();
-  const script =
-    "Add-Type -AssemblyName System.Security;" +
-    "$s = [Console]::In.ReadToEnd().Trim();" +
-    "$e = [Convert]::FromBase64String($s);" +
-    "$b = [System.Security.Cryptography.ProtectedData]::Unprotect($e, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);" +
-    "[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b))";
-  return execFileSync(psPath, ["-NoProfile", "-NonInteractive", "-Command", script], {
-    input: b64,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-    timeout: 8000,
-    windowsHide: true,
-  });
-}
-
-function keychainServiceName(home: string): string {
-  return `keyweir-vault-${sha256Hex(path.resolve(home)).slice(0, 12)}`;
-}
-
-/**
- * Stores the `--trust-device` unlock secret using OS-backed protection (H-9):
- * - Windows: DPAPI (`ProtectedData::Protect`, `CurrentUser`) via stdin (never CLI args).
- * - macOS: Keychain (`security add-generic-password`).
- * - Linux: `secret-tool store` when available.
- * If no OS keyring is available, fails closed unless `KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY=1`.
- */
-export function saveDeviceKey(passphrase: string, home = getKeyweirHome()): string {
-  const deviceKeyPath = getDeviceKeyPath(home);
-
-  if (process.platform === "win32") {
-    const protectedB64 = dpapiProtect(passphrase);
-    atomicWriteFile(deviceKeyPath, `${DPAPI_PREFIX}${protectedB64}`);
-    tightenPermissions(deviceKeyPath, false);
-    return deviceKeyPath;
-  }
-
-  if (process.platform === "darwin") {
-    const service = keychainServiceName(home);
-    try {
-      execFileSync(
-        "/usr/bin/security",
-        ["add-generic-password", "-U", "-s", service, "-a", "master", "-w", passphrase],
-        { stdio: "ignore", timeout: 5000 }
-      );
-      atomicWriteFile(deviceKeyPath, `${KEYCHAIN_PREFIX}${service}`);
-      tightenPermissions(deviceKeyPath, false);
-      return deviceKeyPath;
-    } catch {
-      // fall through to explicit policy gate below
-    }
-  } else if (process.platform === "linux") {
-    const service = keychainServiceName(home);
-    try {
-      execFileSync(
-        "secret-tool",
-        ["store", "--label=Keyweir Master Key", "service", service, "account", "master"],
-        { input: passphrase, stdio: ["pipe", "ignore", "ignore"], timeout: 5000 }
-      );
-      atomicWriteFile(deviceKeyPath, `${KEYCHAIN_PREFIX}${service}`);
-      tightenPermissions(deviceKeyPath, false);
-      return deviceKeyPath;
-    } catch {
-      // fall through to explicit policy gate below
-    }
-  }
-
-  if (process.env.KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY === "1") {
-    atomicWriteFile(deviceKeyPath, `${PLAINTEXT_DEVICE_PREFIX}${passphrase}`);
-    tightenPermissions(deviceKeyPath, false);
-    return deviceKeyPath;
-  }
-
-  throw new Error(
-    "No OS keyring (DPAPI / macOS Keychain / Linux secret-tool) available for --trust-device. Omit --trust-device (use passphrase/KEYWEIR_MASTER_KEY) or set KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY=1 to explicitly accept a plaintext device key."
-  );
-}
-
-/**
- * Returns true if the stored `.device.key` file holds an unencrypted plaintext
- * passphrase (`plain:` prefix or legacy pre-H-9 format — N-L8).
- */
-export function isDeviceKeyPlaintext(home = getKeyweirHome()): boolean {
-  const deviceKeyPath = getDeviceKeyPath(home);
-  if (!fs.existsSync(deviceKeyPath)) return false;
-  const raw = fs.readFileSync(deviceKeyPath, "utf8").trim();
-  if (!raw) return false;
-  return !raw.startsWith(DPAPI_PREFIX) && !raw.startsWith(KEYCHAIN_PREFIX);
-}
-
-export function readDeviceKey(home = getKeyweirHome()): string | null {
-  const deviceKeyPath = getDeviceKeyPath(home);
-  if (!fs.existsSync(deviceKeyPath)) return null;
-  const raw = fs.readFileSync(deviceKeyPath, "utf8").trim();
-  if (!raw) return null;
-
-  if (raw.startsWith(DPAPI_PREFIX)) {
-    return dpapiUnprotect(raw.slice(DPAPI_PREFIX.length));
-  }
-  if (raw.startsWith(KEYCHAIN_PREFIX)) {
-    const service = raw.slice(KEYCHAIN_PREFIX.length).trim();
-    if (process.platform === "darwin") {
-      return execFileSync(
-        "/usr/bin/security",
-        ["find-generic-password", "-s", service, "-a", "master", "-w"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }
-      ).trim();
-    }
-    if (process.platform === "linux") {
-      return execFileSync("secret-tool", ["lookup", "service", service, "account", "master"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 5000,
-      }).trim();
-    }
-    throw new Error("Keychain-protected device key cannot be read on this OS.");
-  }
-  if (raw.startsWith(PLAINTEXT_DEVICE_PREFIX)) {
-    process.stderr.write(
-      `[keyweir] Warning: "${deviceKeyPath}" stores a plaintext device key (plain:). Re-initialize with an OS keyring or omit --trust-device and use KEYWEIR_MASTER_KEY.\n`
-    );
-    return raw.slice(PLAINTEXT_DEVICE_PREFIX.length);
-  }
-  // Legacy fallback for pre-H-9 plaintext device keys — warn loudly (N-L8).
-  process.stderr.write(
-    `[keyweir] Warning: "${deviceKeyPath}" uses a legacy unencrypted plaintext device key format. Migrate with \`keyweir init --trust-device --force\` (OS keyring) or remove the file and use KEYWEIR_MASTER_KEY.\n`
-  );
-  return raw;
-}
-
-export function resolvePassphrase(explicit?: string, home = getKeyweirHome()): string | null {
-  if (explicit && explicit.length > 0) return explicit;
-  const fromEnv = process.env.KEYWEIR_MASTER_KEY?.trim();
-  if (fromEnv && fromEnv.length > 0) return fromEnv;
-  return readDeviceKey(home);
-}
-
 export type AddSecretOptions = {
   name: string;
   value: string;
@@ -255,172 +89,6 @@ export type AddSecretOptions = {
   note?: string;
   pricing?: TokenPricing;
 };
-
-export type GrantLimitInput = number | "unlimited";
-
-export function assertNonNegativeFiniteNumber(
-  value: unknown,
-  label: string,
-  options: { integer?: boolean; max?: number } = {}
-): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new Error(
-      `Invalid ${label}: expected a finite non-negative number (got ${String(value)}).`
-    );
-  }
-  if (options.integer && !Number.isSafeInteger(value)) {
-    throw new Error(
-      `Invalid ${label}: expected a safe non-negative integer (got ${String(value)}).`
-    );
-  }
-  if (options.max !== undefined && value > options.max) {
-    throw new Error(`Invalid ${label}: value ${value} exceeds maximum allowed ${options.max}.`);
-  }
-  return value;
-}
-
-const MAX_SAFE_BUDGET_USD = 1_000_000_000;
-const MAX_SAFE_TTL_SECONDS = 100 * 365 * 24 * 3600;
-
-function parseGrantLimit(
-  raw: unknown,
-  label: string,
-  defaultValue: GrantLimitInput,
-  opts: { integer?: boolean; max?: number } = {}
-): { value: number; unlimited: boolean } {
-  if (raw === undefined) {
-    if (defaultValue === "unlimited") return { value: 0, unlimited: true };
-    return { value: defaultValue, unlimited: false };
-  }
-  if (raw === "unlimited") {
-    return { value: 0, unlimited: true };
-  }
-  const num = assertNonNegativeFiniteNumber(raw, label, opts);
-  return { value: num, unlimited: false };
-}
-
-/**
- * Strictly validates a persisted or in-memory AgentGrant record so tampered,
- * corrupted, or JSON-coerced (`null`) numeric fields cannot silently disable
- * rate, request, or spend enforcement (N-H3).
- */
-export function validateGrantRecord(grant: unknown, keyHint?: string): asserts grant is AgentGrant {
-  if (!grant || typeof grant !== "object" || Array.isArray(grant)) {
-    throw new Error(`Malformed grant record${keyHint ? ` "${keyHint}"` : ""}.`);
-  }
-  const g = grant as Record<string, unknown>;
-  if (typeof g.id !== "string" || !g.id || typeof g.name !== "string" || !g.name) {
-    throw new Error(`Malformed grant identity${keyHint ? ` "${keyHint}"` : ""}.`);
-  }
-  if (typeof g.tokenHash !== "string" || !/^[0-9a-f]{64}$/i.test(g.tokenHash)) {
-    throw new Error(`Malformed tokenHash on grant "${g.name}".`);
-  }
-  if (!Array.isArray(g.allowedSecrets) || g.allowedSecrets.some((s) => typeof s !== "string")) {
-    throw new Error(`Malformed allowedSecrets on grant "${g.name}".`);
-  }
-  if (!Array.isArray(g.allowedHosts) || g.allowedHosts.some((h) => typeof h !== "string")) {
-    throw new Error(`Malformed allowedHosts on grant "${g.name}".`);
-  }
-  if (
-    !Array.isArray(g.allowedMethods) ||
-    g.allowedMethods.length === 0 ||
-    g.allowedMethods.some((m) => typeof m !== "string" || !m.trim())
-  ) {
-    throw new Error(
-      `Malformed allowedMethods on grant "${g.name}": must be a non-empty array of HTTP methods.`
-    );
-  }
-  if (typeof g.revoked !== "boolean") {
-    throw new Error(`Malformed revoked flag on grant "${g.name}".`);
-  }
-  if (g.expiresAt !== null && (typeof g.expiresAt !== "string" || Number.isNaN(new Date(g.expiresAt).getTime()))) {
-    throw new Error(`Malformed expiresAt timestamp on grant "${g.name}".`);
-  }
-
-  if (
-    g.committedReservationIds !== undefined &&
-    (!Array.isArray(g.committedReservationIds) ||
-      g.committedReservationIds.some((id) => typeof id !== "string" || !id))
-  ) {
-    throw new Error(`Malformed committedReservationIds on grant "${g.name}".`);
-  }
-  if (
-    g.pinnedReservationIds !== undefined &&
-    (!Array.isArray(g.pinnedReservationIds) ||
-      g.pinnedReservationIds.some((id) => typeof id !== "string" || !id))
-  ) {
-    throw new Error(`Malformed pinnedReservationIds on grant "${g.name}".`);
-  }
-
-  for (const flag of ["unlimitedRpm", "unlimitedRequests", "unlimitedBudget"] as const) {
-    if (g[flag] !== undefined && typeof g[flag] !== "boolean") {
-      throw new Error(`Malformed ${flag} flag on grant "${g.name}".`);
-    }
-  }
-
-  assertNonNegativeFiniteNumber(g.maxRequestsPerMinute, `grant "${g.name}" maxRequestsPerMinute`, {
-    integer: true,
-  });
-  assertNonNegativeFiniteNumber(g.maxRequestsTotal, `grant "${g.name}" maxRequestsTotal`, {
-    integer: true,
-  });
-  assertNonNegativeFiniteNumber(g.maxBudgetUsd, `grant "${g.name}" maxBudgetUsd`, {
-    max: MAX_SAFE_BUDGET_USD,
-  });
-  assertNonNegativeFiniteNumber(g.requestsUsed, `grant "${g.name}" requestsUsed`, {
-    integer: true,
-  });
-  assertNonNegativeFiniteNumber(g.spendUsd, `grant "${g.name}" spendUsd`, {
-    max: MAX_SAFE_BUDGET_USD,
-  });
-}
-
-function validateVaultData(data: unknown): asserts data is VaultData {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    throw new Error("Malformed vault payload: expected an object.");
-  }
-  const d = data as Record<string, unknown>;
-  if (!d.secrets || typeof d.secrets !== "object" || Array.isArray(d.secrets)) {
-    throw new Error("Malformed vault payload: secrets must be an object.");
-  }
-  if (!d.grants || typeof d.grants !== "object" || Array.isArray(d.grants)) {
-    throw new Error("Malformed vault payload: grants must be an object.");
-  }
-  if (!d.settings || typeof d.settings !== "object" || Array.isArray(d.settings)) {
-    throw new Error("Malformed vault payload: settings must be an object.");
-  }
-  const s = d.settings as Record<string, unknown>;
-  if (typeof s.killSwitch !== "boolean") {
-    throw new Error("Malformed vault settings: killSwitch must be a boolean.");
-  }
-  for (const [k, secret] of Object.entries(d.secrets as Record<string, unknown>)) {
-    if (FORBIDDEN_HANDLE_NAMES.has(k.toLowerCase())) {
-      throw new Error(`Reserved prototype key "${k}" is forbidden in vault secrets.`);
-    }
-    if (!secret || typeof secret !== "object" || Array.isArray(secret)) {
-      throw new Error(`Malformed secret entry "${k}".`);
-    }
-    const sec = secret as Record<string, unknown>;
-    if (sec.pricing !== undefined) {
-      if (!sec.pricing || typeof sec.pricing !== "object" || Array.isArray(sec.pricing)) {
-        throw new Error(`Malformed pricing config on secret "${k}".`);
-      }
-      const p = sec.pricing as Record<string, unknown>;
-      assertNonNegativeFiniteNumber(p.inputPerMillionUsd, `secret "${k}" inputPerMillionUsd`, {
-        max: MAX_SAFE_BUDGET_USD,
-      });
-      assertNonNegativeFiniteNumber(p.outputPerMillionUsd, `secret "${k}" outputPerMillionUsd`, {
-        max: MAX_SAFE_BUDGET_USD,
-      });
-    }
-  }
-  for (const [k, grant] of Object.entries(d.grants as Record<string, unknown>)) {
-    if (FORBIDDEN_HANDLE_NAMES.has(k.toLowerCase())) {
-      throw new Error(`Reserved prototype key "${k}" is forbidden in vault grants.`);
-    }
-    validateGrantRecord(grant, k);
-  }
-}
 
 export type CreateGrantOptions = {
   name: string;
@@ -698,7 +366,10 @@ export class KeyweirVault {
     return { ...this.data.settings };
   }
 
-  setKillSwitch(enabled: boolean, reason?: string): VaultData["settings"] {
+  setKillSwitch(enabled: boolean, reason?: string, adminPassphrase?: string): VaultData["settings"] {
+    if (!enabled) {
+      this.assertAdminPassphrase(adminPassphrase, "resuming after halt");
+    }
     return this.mutateLocked(() => {
       this.data.settings.killSwitch = enabled;
       if (enabled) {
@@ -712,7 +383,8 @@ export class KeyweirVault {
     });
   }
 
-  setSecret(opts: AddSecretOptions): MaskedSecret {
+  setSecret(opts: AddSecretOptions, adminPassphrase: string): MaskedSecret {
+    this.assertAdminPassphrase(adminPassphrase, "adding or overwriting a secret");
     const name = normalizeHandleName(opts.name);
     if (!opts.value || opts.value.length === 0) {
       throw new Error("Secret value cannot be empty.");
@@ -772,7 +444,8 @@ export class KeyweirVault {
       .map(toMaskedSecret);
   }
 
-  deleteSecret(name: string): boolean {
+  deleteSecret(name: string, adminPassphrase: string): boolean {
+    this.assertAdminPassphrase(adminPassphrase, "removing a secret");
     const normalized = normalizeHandleName(name);
     return this.mutateLocked(() => {
       if (!Object.hasOwn(this.data.secrets, normalized)) return false;
@@ -785,7 +458,8 @@ export class KeyweirVault {
     });
   }
 
-  createGrant(opts: CreateGrantOptions): { grant: AgentGrant; rawToken: string } {
+  createGrant(opts: CreateGrantOptions, adminPassphrase: string): { grant: AgentGrant; rawToken: string } {
+    this.assertAdminPassphrase(adminPassphrase, "creating a grant");
     const cleanName = opts.name.trim();
     if (!cleanName) throw new Error("Grant name is required.");
     const allowedSecrets = [...new Set(opts.allowedSecrets.map((s) => normalizeHandleName(s)))];
@@ -886,9 +560,120 @@ export class KeyweirVault {
     });
   }
 
-  listGrants(): AgentGrant[] {
+  /**
+   * Verifies a user-supplied passphrase directly against the vault's on-disk encrypted
+   * envelope via scrypt + AES-GCM authentication tag. Never consults KEYWEIR_MASTER_KEY
+   * or `.device.key`.
+   */
+  verifyPassphrase(candidate: string | undefined): boolean {
+    if (!candidate || typeof candidate !== "string") return false;
+    try {
+      if (this.initializedOnDisk && fs.existsSync(this.vaultPath)) {
+        const envelope = JSON.parse(fs.readFileSync(this.vaultPath, "utf8")) as EncryptedVaultEnvelope;
+        decryptVault(envelope, candidate);
+        return true;
+      }
+      return timingSafeEqualStr(candidate, this.passphrase);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Requires an explicit valid vault passphrase for privileged operations.
+   * Never falls back to KEYWEIR_MASTER_KEY or trusted-device unlock.
+   */
+  assertAdminPassphrase(candidate: string | undefined, actionLabel: string): void {
+    if (!candidate || typeof candidate !== "string") {
+      throw new Error(
+        `Vault passphrase is required for ${actionLabel}. Provide it interactively (KEYWEIR_MASTER_KEY and --trust-device are ignored).`
+      );
+    }
+    if (!this.verifyPassphrase(candidate)) {
+      throw new Error(`Invalid vault passphrase for ${actionLabel}.`);
+    }
+  }
+
+  /**
+   * Mints a short-lived ephemeral child grant token strictly scoped to an existing
+   * active parent grant (used by `keyweir run` proxy mode). Never widens permissions,
+   * never extends parent expiry, and shares the parent's quota accounting.
+   */
+  createEphemeralRunGrant(
+    parentIdOrName: string,
+    ttlSeconds = 3600
+  ): { grant: AgentGrant; rawToken: string } {
+    const ttl = assertNonNegativeFiniteNumber(ttlSeconds, "ttlSeconds", {
+      max: MAX_SAFE_TTL_SECONDS,
+    });
+    if (ttl <= 0) {
+      throw new Error("Invalid ephemeral ttlSeconds: must be > 0.");
+    }
+    return this.mutateLocked(() => {
+      const direct = Object.hasOwn(this.data.grants, parentIdOrName)
+        ? this.data.grants[parentIdOrName]
+        : undefined;
+      const parent =
+        direct ??
+        Object.values(this.data.grants).find(
+          (g) => g.name.toLowerCase() === parentIdOrName.toLowerCase()
+        );
+      if (!parent) {
+        throw new Error(`Grant "${parentIdOrName}" not found.`);
+      }
+      validateGrantRecord(parent, parent.id);
+      if (parent.ephemeral || parent.parentGrantId) {
+        throw new Error("Cannot mint an ephemeral run grant from another ephemeral grant.");
+      }
+      if (parent.revoked) {
+        throw new Error(`Grant "${parent.name}" is revoked.`);
+      }
+      const now = Date.now();
+      let expiresAtMs = now + ttl * 1000;
+      if (parent.expiresAt) {
+        const parentExpMs = new Date(parent.expiresAt).getTime();
+        if (parentExpMs <= now) {
+          throw new Error(`Grant "${parent.name}" has expired.`);
+        }
+        expiresAtMs = Math.min(expiresAtMs, parentExpMs);
+      }
+      const rawToken = generateToken(GRANT_TOKEN_PREFIX, 24);
+      const id = `gr_run_${crypto.randomBytes(8).toString("hex")}`;
+      const childGrant: AgentGrant = {
+        id,
+        name: `${parent.name}#run-${crypto.randomBytes(4).toString("hex")}`,
+        tokenHash: sha256Hex(rawToken),
+        tokenHint: `${rawToken.slice(0, 12)}…${rawToken.slice(-4)}`,
+        allowedSecrets: [...parent.allowedSecrets],
+        allowedHosts: [...parent.allowedHosts],
+        allowedMethods: [...parent.allowedMethods],
+        maxRequestsPerMinute: parent.maxRequestsPerMinute,
+        unlimitedRpm: Boolean(parent.unlimitedRpm),
+        maxRequestsTotal: parent.maxRequestsTotal,
+        unlimitedRequests: Boolean(parent.unlimitedRequests),
+        maxBudgetUsd: parent.maxBudgetUsd,
+        unlimitedBudget: Boolean(parent.unlimitedBudget),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        revoked: false,
+        requestsUsed: 0,
+        spendUsd: 0,
+        allowedBridgeTools: parent.allowedBridgeTools ? [...parent.allowedBridgeTools] : undefined,
+        ephemeral: true,
+        parentGrantId: parent.id,
+        createdAt: new Date(now).toISOString(),
+        lastUsedAt: null,
+      };
+      validateGrantRecord(childGrant, id);
+      this.data.grants[id] = childGrant;
+      return { grant: { ...childGrant }, rawToken };
+    });
+  }
+
+  listGrants(options?: { includeEphemeral?: boolean }): AgentGrant[] {
     this.reloadIfChanged();
+    const includeEphemeral = Boolean(options?.includeEphemeral);
     return Object.values(this.data.grants)
+      .filter((g) => includeEphemeral || !g.ephemeral)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((g) => ({ ...g }));
   }
@@ -1006,7 +791,8 @@ export class KeyweirVault {
     });
   }
 
-  deleteGrant(idOrName: string): boolean {
+  deleteGrant(idOrName: string, adminPassphrase: string): boolean {
+    this.assertAdminPassphrase(adminPassphrase, "deleting a grant");
     return this.mutateLocked(() => {
       const direct = Object.hasOwn(this.data.grants, idOrName)
         ? this.data.grants[idOrName]
@@ -1025,7 +811,12 @@ export class KeyweirVault {
   /**
    * Rotates master passphrase in-place while preserving all secrets, grants, and settings.
    */
-  rotateMasterPassphrase(newPassphrase: string, trustDevice = false): void {
+  rotateMasterPassphrase(
+    newPassphrase: string,
+    trustDevice = false,
+    currentPassphrase?: string
+  ): void {
+    this.assertAdminPassphrase(currentPassphrase, "rotating the master passphrase");
     if (!newPassphrase || newPassphrase.length < MIN_PASSPHRASE_LENGTH) {
       throw new Error(
         `New passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters long.`
@@ -1064,3 +855,4 @@ export function toMaskedSecret(entry: SecretEntry): MaskedSecret {
 }
 
 export { maskSecret };
+

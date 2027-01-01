@@ -46,6 +46,20 @@ function isAllowedOrigin(origin: string | undefined, activePort: number, boundHo
   return allowedHosts.has(h) && p === String(activePort);
 }
 
+function extractAdminPassphrase(
+  req: http.IncomingMessage,
+  body?: Record<string, unknown>
+): string | undefined {
+  if (body && typeof body.adminPassphrase === "string" && body.adminPassphrase.length > 0) {
+    return body.adminPassphrase;
+  }
+  const hdr = req.headers["x-keyweir-admin-passphrase"];
+  if (typeof hdr === "string" && hdr.length > 0) {
+    return hdr;
+  }
+  return undefined;
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const raw = JSON.stringify(body);
   res.writeHead(status, {
@@ -241,7 +255,12 @@ export class KeyweirUiServer {
         const body = await readJsonBody(req);
         const enabled = Boolean(body.enabled);
         const reason = typeof body.reason === "string" ? body.reason : undefined;
-        const settings = this.opts.vault.setKillSwitch(enabled, reason);
+        const adminPass = extractAdminPassphrase(req, body);
+        if (!enabled && !this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to resume traffic after halt." });
+          return;
+        }
+        const settings = this.opts.vault.setKillSwitch(enabled, reason, adminPass);
         this.opts.audit.log({
           kind: "kill_switch",
           detail: enabled ? `Emergency halt activated${reason ? `: ${reason}` : ""}` : "Traffic resumed",
@@ -252,15 +271,23 @@ export class KeyweirUiServer {
 
       if (method === "POST" && urlObj.pathname === "/api/secrets") {
         const body = await readJsonBody(req);
-        const masked = this.opts.vault.setSecret({
-          name: String(body.name ?? ""),
-          value: String(body.value ?? ""),
-          provider: typeof body.provider === "string" ? body.provider : undefined,
-          allowedHosts: Array.isArray(body.allowedHosts)
-            ? body.allowedHosts.map(String)
-            : undefined,
-          note: typeof body.note === "string" ? body.note : undefined,
-        });
+        const adminPass = extractAdminPassphrase(req, body);
+        if (!this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to add or overwrite a secret." });
+          return;
+        }
+        const masked = this.opts.vault.setSecret(
+          {
+            name: String(body.name ?? ""),
+            value: String(body.value ?? ""),
+            provider: typeof body.provider === "string" ? body.provider : undefined,
+            allowedHosts: Array.isArray(body.allowedHosts)
+              ? body.allowedHosts.map(String)
+              : undefined,
+            note: typeof body.note === "string" ? body.note : undefined,
+          },
+          adminPass!
+        );
         this.opts.audit.log({
           kind: "vault_op",
           secretName: masked.name,
@@ -272,8 +299,14 @@ export class KeyweirUiServer {
 
       const delSecMatch = urlObj.pathname.match(/^\/api\/secrets\/([^/]+)$/);
       if (method === "DELETE" && delSecMatch) {
+        const body = await readJsonBody(req);
+        const adminPass = extractAdminPassphrase(req, body);
+        if (!this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to remove a secret." });
+          return;
+        }
         const name = decodeURIComponent(delSecMatch[1]!);
-        const deleted = this.opts.vault.deleteSecret(name);
+        const deleted = this.opts.vault.deleteSecret(name, adminPass!);
         if (!deleted) {
           sendJson(res, 404, { error: "Secret handle not found." });
           return;
@@ -289,19 +322,27 @@ export class KeyweirUiServer {
 
       if (method === "POST" && urlObj.pathname === "/api/grants") {
         const body = await readJsonBody(req);
-        const { grant, rawToken } = this.opts.vault.createGrant({
-          name: String(body.name ?? ""),
-          allowedSecrets: Array.isArray(body.allowedSecrets)
-            ? body.allowedSecrets.map(String)
-            : [],
-          allowedHosts: Array.isArray(body.allowedHosts)
-            ? body.allowedHosts.map(String)
-            : undefined,
-          maxRequestsPerMinute: body.maxRequestsPerMinute as number | "unlimited" | undefined,
-          maxRequestsTotal: body.maxRequestsTotal as number | "unlimited" | undefined,
-          maxBudgetUsd: body.maxBudgetUsd as number | "unlimited" | undefined,
-          ttlSeconds: body.ttlSeconds as number | null | undefined,
-        });
+        const adminPass = extractAdminPassphrase(req, body);
+        if (!this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to create a grant." });
+          return;
+        }
+        const { grant, rawToken } = this.opts.vault.createGrant(
+          {
+            name: String(body.name ?? ""),
+            allowedSecrets: Array.isArray(body.allowedSecrets)
+              ? body.allowedSecrets.map(String)
+              : [],
+            allowedHosts: Array.isArray(body.allowedHosts)
+              ? body.allowedHosts.map(String)
+              : undefined,
+            maxRequestsPerMinute: body.maxRequestsPerMinute as number | "unlimited" | undefined,
+            maxRequestsTotal: body.maxRequestsTotal as number | "unlimited" | undefined,
+            maxBudgetUsd: body.maxBudgetUsd as number | "unlimited" | undefined,
+            ttlSeconds: body.ttlSeconds as number | null | undefined,
+          },
+          adminPass!
+        );
         this.opts.audit.log({
           kind: "grant_op",
           grantId: grant.id,
@@ -325,8 +366,14 @@ export class KeyweirUiServer {
 
       const delGrantMatch = urlObj.pathname.match(/^\/api\/grants\/([^/]+)$/);
       if (method === "DELETE" && delGrantMatch) {
+        const body = await readJsonBody(req);
+        const adminPass = extractAdminPassphrase(req, body);
+        if (!this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to delete a grant." });
+          return;
+        }
         const id = decodeURIComponent(delGrantMatch[1]!);
-        const ok = this.opts.vault.deleteGrant(id);
+        const ok = this.opts.vault.deleteGrant(id, adminPass!);
         if (!ok) return sendJson(res, 404, { error: "Grant not found." });
         this.opts.audit.log({ kind: "grant_op", grantId: id, detail: "Deleted grant" });
         sendJson(res, 200, { deleted: true });
@@ -365,13 +412,21 @@ export class KeyweirUiServer {
           sendJson(res, 404, { error: `Unknown client "${clientId}".` });
           return;
         }
+        const migratePlaintext = Boolean(body.migratePlaintext);
+        const dryRun = Boolean(body.dryRun);
+        const adminPass = extractAdminPassphrase(req, body);
+        if (migratePlaintext && !dryRun && !this.opts.vault.verifyPassphrase(adminPass)) {
+          sendJson(res, 403, { error: "Valid vault passphrase required to migrate secrets into the vault." });
+          return;
+        }
         const syncRes = syncClientConfig({
           clientLabel: detected.label,
           configPath: detected.configPath,
           serverKey: detected.serverKey,
           vault: this.opts.vault,
-          migratePlaintext: Boolean(body.migratePlaintext),
-          dryRun: Boolean(body.dryRun),
+          adminPassphrase: adminPass,
+          migratePlaintext,
+          dryRun,
           keyweirHome: this.opts.vault.home,
         });
         this.opts.audit.log({

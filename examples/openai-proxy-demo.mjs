@@ -1,5 +1,5 @@
 /**
- * Drop-in example: calling OpenAI through Keyweir's local zero-leak proxy.
+ * Drop-in example: calling OpenAI through Keyweir's local scoped proxy.
  * The script ONLY holds a scoped agent grant token (`kw_ag_...`).
  * The real OpenAI API key stays encrypted inside ~/.keyweir/vault.enc.json.
  *

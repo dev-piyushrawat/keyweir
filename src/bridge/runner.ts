@@ -3,7 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
-import { runWithVault } from "../runner/exec.js";
+import { runScrubbedCommand, runWithVault } from "../runner/exec.js";
+import {
+  MAX_APPROVED_SCRIPT_BYTES,
+  MAX_BRIDGE_MANIFEST_BYTES,
+  readAndHashFileBounded,
+  verifyApprovedFile,
+} from "./approvals.js";
 import {
   DEFAULT_RESERVATION_LEASE_MS,
   QuotaLedger,
@@ -40,104 +46,19 @@ import {
   type ValidateManifestOptions,
 } from "./manifest.js";
 
-export type BridgeExecutionResult = {
-  ok: boolean;
-  needsConfirmation?: boolean;
-  confirmToken?: string;
-  preview?: Record<string, unknown>;
-  output?: unknown;
-  error?: string;
-  redactionCount?: number;
-};
+import {
+  CONFIRM_TTL_MS,
+  MAX_PENDING_CONFIRMATIONS,
+  enforceBlenderSafety,
+  interpolate,
+  interpolateDeep,
+  isBlenderExecutable,
+  resolveContainedPath,
+  type BridgeExecutionResult,
+  type PendingConfirmation,
+} from "./paths-and-safety.js";
 
-function interpolate(
-  template: string,
-  values: Record<string, unknown>,
-  urlEncode = false
-): string {
-  return template.replace(/\{\{([a-zA-Z0-9_.-]+)\}\}/g, (_match, key: string) => {
-    const val = values[key];
-    if (val === undefined || val === null) return "";
-    const str = String(val);
-    return urlEncode ? encodeURIComponent(str) : str;
-  });
-}
-
-function interpolateDeep(
-  node: unknown,
-  values: Record<string, unknown>
-): unknown {
-  if (typeof node === "string") {
-    return interpolate(node, values, false);
-  }
-  if (Array.isArray(node)) {
-    return node.map((item) => interpolateDeep(item, values));
-  }
-  if (node && typeof node === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      out[k] = interpolateDeep(v, values);
-    }
-    return out;
-  }
-  return node;
-}
-
-/**
- * Resolves a path strictly inside `rootDir` using canonical realpaths so symlinks
- * and Windows junctions cannot escape the workspace sandbox (H-8).
- */
-function resolveRealPathWithMissingTail(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  const missingSegments: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = fs.realpathSync(cursor);
-      return missingSegments.length > 0
-        ? path.join(real, ...missingSegments.reverse())
-        : real;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return abs;
-      missingSegments.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
-  const a = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
-  const b = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
-  const rel = path.relative(a, b);
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-function resolveContainedPath(rawPath: string, rootDir: string): string {
-  const absRoot = path.resolve(rootDir);
-  const realRoot = resolveRealPathWithMissingTail(absRoot);
-  const resolved = path.resolve(realRoot, rawPath);
-  // First lexical containment check.
-  if (!isInsideRoot(realRoot, resolved)) {
-    throw new Error(`Path "${rawPath}" escapes workspace sandbox "${absRoot}".`);
-  }
-  // Then realpath containment check (defeats symlinks and Windows junctions — H-8).
-  const realResolved = resolveRealPathWithMissingTail(resolved);
-  if (!isInsideRoot(realRoot, realResolved)) {
-    throw new Error(`Path "${rawPath}" escapes workspace sandbox via symlink/junction.`);
-  }
-  return realResolved;
-}
-
-type PendingConfirmation = {
-  token: string;
-  toolName: string;
-  argsDigest: string;
-  expiresAt: number;
-};
-
-const CONFIRM_TTL_MS = 2 * 60 * 1000;
-const MAX_PENDING_CONFIRMATIONS = 100;
+export type { BridgeExecutionResult };
 
 export class BridgeRunner {
   private readonly manifest: BridgeManifest;
@@ -508,9 +429,12 @@ export class BridgeRunner {
           }
           resolvedArgs[0] = resolveContainedPath(scriptArg, workspaceRoot);
         }
-        if (this.allowedExecutables && this.allowedExecutables.length > 0) {
-          const exeHasSep = executableToRun.includes("/") || executableToRun.includes("\\");
-          if (exeHasSep) {
+        if (isBlenderExecutable(executableToRun)) {
+          enforceBlenderSafety(resolvedArgs, workspaceRoot, params.vault.home);
+        }
+        const exeHasSep = executableToRun.includes("/") || executableToRun.includes("\\");
+        if (exeHasSep) {
+          if (this.allowedExecutables && this.allowedExecutables.length > 0) {
             const realExe = fs.realpathSync(path.resolve(executableToRun));
             const normRealExe = process.platform === "win32" ? realExe.toLowerCase() : realExe;
             let matched = false;
@@ -533,16 +457,18 @@ export class BridgeRunner {
                 `Executable "${tool.action.executable}" failed canonical allowedExecutables verification.`
               );
             }
-          } else {
-            // Defeat Windows cwd binary hijacking: resolve bare allowed names strictly from non-cwd PATH.
-            const resolvedFromPath = resolveBareExecutableFromPath(executableToRun, cwd);
-            if (!resolvedFromPath) {
-              throw new Error(
-                `Bare allowed executable "${executableToRun}" could not be safely resolved from non-cwd PATH.`
-              );
-            }
-            executableToRun = resolvedFromPath;
           }
+        } else {
+          // ALWAYS resolve bare executables strictly from non-cwd, absolute PATH entries —
+          // even when allowedExecutables is unset (e.g. CLI `mcp --bridge`) — to defeat
+          // Windows CreateProcessW cwd binary hijacking (FA-H2, EXT-6).
+          const resolvedFromPath = resolveBareExecutableFromPath(executableToRun, cwd);
+          if (!resolvedFromPath) {
+            throw new Error(
+              `Bare executable "${executableToRun}" could not be safely resolved from non-cwd PATH.`
+            );
+          }
+          executableToRun = resolvedFromPath;
         }
       } catch (err) {
         return {
@@ -611,17 +537,29 @@ export class BridgeRunner {
             };
           }
         }
-        const res = await runWithVault({
-          vault: params.vault,
-          audit: params.audit,
-          command: executableToRun,
-          args: resolvedArgs,
-          cwd,
-          envBindings: tool.action.secretEnv,
-          grantNameOrId: params.grantNameOrId,
-          quotaReservation: cmdQuota ?? undefined,
-          timeoutMs: tool.action.timeoutMs ?? 60_000,
-        });
+        const hasSecretEnv = Boolean(tool.action.secretEnv && Object.keys(tool.action.secretEnv).length > 0);
+        const res = hasSecretEnv
+          ? await runWithVault({
+              vault: params.vault,
+              audit: params.audit,
+              command: executableToRun,
+              args: resolvedArgs,
+              cwd,
+              envBindings: tool.action.secretEnv,
+              grantNameOrId: params.grantNameOrId,
+              quotaReservation: cmdQuota ?? undefined,
+              timeoutMs: tool.action.timeoutMs ?? 60_000,
+            })
+          : await runScrubbedCommand({
+              vault: params.vault,
+              audit: params.audit,
+              command: executableToRun,
+              args: resolvedArgs,
+              cwd,
+              grantId: grant?.id,
+              grantName: grant?.name,
+              timeoutMs: tool.action.timeoutMs ?? 60_000,
+            });
         cmdCommitAttempted = true;
         cmdQuota?.commit(1, 0);
         cmdCommitted = true;
@@ -1030,12 +968,19 @@ export class BridgeRunner {
   }
 }
 
-export function loadBridgeManifest(manifestPath: string): {
+export function loadBridgeManifest(
+  manifestPath: string,
+  options?: { home?: string; requireApproval?: boolean }
+): {
   manifest: BridgeManifest;
   manifestDir: string;
 } {
-  const abs = path.resolve(manifestPath);
-  const raw = JSON.parse(fs.readFileSync(abs, "utf8")) as unknown;
+  const requireApproval = options?.requireApproval !== false;
+  const info = requireApproval
+    ? verifyApprovedFile(manifestPath, "manifest", MAX_BRIDGE_MANIFEST_BYTES, options?.home)
+    : readAndHashFileBounded(manifestPath, MAX_BRIDGE_MANIFEST_BYTES, "Bridge manifest");
+  const raw = JSON.parse(info.buf.toString("utf8")) as unknown;
   const manifest = validateBridgeManifest(raw);
-  return { manifest, manifestDir: path.dirname(abs) };
+  return { manifest, manifestDir: path.dirname(info.realPath) };
 }
+

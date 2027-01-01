@@ -6,6 +6,7 @@ import { getBackupsDir, getKeyweirHome, HANDLE_PREFIX, KEYWEIR_VERSION } from ".
 import { normalizeHandleName, type KeyweirVault } from "../vault/store.js";
 import { atomicWriteFile, maskSecret, secretFingerprint, tightenPermissions } from "../vault/crypto.js";
 import { isPathInsideRoots, scanText } from "../scanner/scanner.js";
+import { canRedirectProviderBaseUrl, getProviderBaseUrlEnv } from "../runner/process-utils.js";
 
 /** Maximum AI client configuration file size read by `detectClients()` and `syncClientConfig()` (2 MiB — B-M3). */
 export const MAX_CLIENT_CONFIG_BYTES = 2 * 1024 * 1024;
@@ -58,6 +59,7 @@ export type DetectedClient = {
   exists: boolean;
   hasKeyweir: boolean;
   plaintextKeyCount: number;
+  legacyRunCount: number;
   serverKey: "mcpServers" | "servers";
 };
 
@@ -108,22 +110,18 @@ export function detectClients(options?: DetectClientsOptions): DetectedClient[] 
       const exists = fs.existsSync(c.configPath);
       let hasKeyweir = false;
       let plaintextKeyCount = 0;
+      let legacyRunCount = 0;
       if (exists) {
         try {
-          const stat = fs.statSync(c.configPath);
-          if (stat.size <= MAX_CLIENT_CONFIG_BYTES) {
-            const raw = fs.readFileSync(c.configPath, "utf8");
-            plaintextKeyCount = scanText(raw, c.configPath, "ai-config").length;
-            const parsed = JSON.parse(raw) as Record<string, unknown>;
-            const servers = Object.hasOwn(parsed, c.serverKey) ? parsed[c.serverKey] : undefined;
-            if (
-              servers &&
-              typeof servers === "object" &&
-              !Array.isArray(servers) &&
-              Object.hasOwn(servers, "keyweir")
-            ) {
+          const raw = readFileBounded(c.configPath, MAX_CLIENT_CONFIG_BYTES, "Client config").toString("utf8");
+          plaintextKeyCount = scanText(raw, c.configPath, "ai-config").length;
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          const servers = Object.hasOwn(parsed, c.serverKey) ? parsed[c.serverKey] : undefined;
+          if (servers && typeof servers === "object" && !Array.isArray(servers)) {
+            if (Object.hasOwn(servers, "keyweir")) {
               hasKeyweir = true;
             }
+            legacyRunCount = findLegacyKeyweirRunEntries(servers as Record<string, unknown>).length;
           }
         } catch {
           // leave defaults
@@ -134,9 +132,22 @@ export function detectClients(options?: DetectClientsOptions): DetectedClient[] 
         exists,
         hasKeyweir,
         plaintextKeyCount,
+        legacyRunCount,
       };
     });
 }
+
+export type SyncSkippedServer = {
+  serverName: string;
+  reason: string;
+};
+
+export type LegacyRunEntry = {
+  serverName: string;
+  command: string;
+  args: string[];
+  message: string;
+};
 
 export type SyncClientResult = {
   client: string;
@@ -152,6 +163,8 @@ export type SyncClientResult = {
     handle: string;
     maskedValue: string;
   }>;
+  skippedServers: SyncSkippedServer[];
+  legacyRunEntries: LegacyRunEntry[];
 };
 
 /**
@@ -216,15 +229,96 @@ export function resolveUniqueHandle(
   throw new Error(`Could not allocate a unique handle for "${baseHandle}" after 10000 collisions.`);
 }
 
+function getKeyweirRunArgIndex(command: string, args: unknown): number | null {
+  const base = path.basename(command).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  const argList = Array.isArray(args) ? args.map(String) : [];
+  if (base === "keyweir") return argList[0] === "run" ? 0 : null;
+  if (base === "node" && argList.length >= 2) {
+    const first = argList[0]!.toLowerCase();
+    if (first.endsWith("cli.js") && first.includes("keyweir") && argList[1] === "run") {
+      return 1;
+    }
+  }
+  if (base === "npx" && argList.length >= 3) {
+    const first = argList[0]!.toLowerCase();
+    if (first === "-y" && argList[1]?.toLowerCase().startsWith("keyweir") && argList[2] === "run") {
+      return 2;
+    }
+  }
+  return null;
+}
+
+function isKeyweirRunInvocation(command: string, args: unknown): boolean {
+  return getKeyweirRunArgIndex(command, args) !== null;
+}
+
+function hasGrantFlagBeforeSeparator(args: string[], startIdx: number): boolean {
+  for (let i = startIdx; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") return false;
+    if (a === "--grant") {
+      const next = args[i + 1];
+      return typeof next === "string" && next.trim().length > 0 && !next.startsWith("--");
+    }
+    if (a.startsWith("--grant=")) {
+      return a.slice("--grant=".length).trim().length > 0;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects old `keyweir run` MCP config entries that omit `--grant <name>` before `--`.
+ * Those entries fail to launch in Keyweir v0.2.0+.
+ */
+export function findLegacyKeyweirRunEntries(servers: Record<string, unknown>): LegacyRunEntry[] {
+  const out: LegacyRunEntry[] = [];
+  for (const [serverName, rawEntry] of Object.entries(servers)) {
+    if (
+      serverName === "keyweir" ||
+      FORBIDDEN_SERVER_KEYS.has(serverName) ||
+      !rawEntry ||
+      typeof rawEntry !== "object" ||
+      Array.isArray(rawEntry)
+    ) {
+      continue;
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    if (typeof entry.command !== "string") continue;
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    const runIdx = getKeyweirRunArgIndex(entry.command, args);
+    if (runIdx === null) continue;
+    if (!hasGrantFlagBeforeSeparator(args, runIdx + 1)) {
+      out.push({
+        serverName,
+        command: entry.command,
+        args,
+        message:
+          `Server "${serverName}" uses an old \`keyweir run\` entry without \`--grant\`, which fails to start in v0.2.0. ` +
+          `Fix it by adding \`--grant <grant> --env VAR=<handle>\` before \`--\` for proxy-redirectable providers ` +
+          `(openai, anthropic, gemini, openrouter, groq, xai, deepseek, mistral). Servers that need the real key ` +
+          `cannot run non-interactively via \`--inject-raw\` (which always requires a typed passphrase); keep their ` +
+          `original config command or run them manually in an interactive terminal.`,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Registers the Keyweir MCP server into an AI client config file and optionally migrates
  * plaintext secrets in sibling MCP server `env` blocks into the encrypted Keyweir vault.
+ *
+ * Proxy mode is used ONLY for providers whose base URL can be redirected and when `--grant`
+ * covers every migrated handle. Servers that need the real key are left unchanged with
+ * an explanation in `result.skippedServers` (`--inject-raw` always requires a typed passphrase).
  */
 export function syncClientConfig(options: {
   clientLabel: string;
   configPath: string;
   serverKey: "mcpServers" | "servers";
   vault?: KeyweirVault;
+  adminPassphrase?: string;
   migratePlaintext?: boolean;
   dryRun?: boolean;
   grantName?: string;
@@ -238,12 +332,18 @@ export function syncClientConfig(options: {
     dryRun: Boolean(options.dryRun),
     addedKeyweir: false,
     migratedSecrets: [],
+    skippedServers: [],
+    legacyRunEntries: [],
   };
 
   let rawOrig: Buffer | null = null;
   let config: Record<string, unknown> = {};
   const exists = fs.existsSync(options.configPath);
   if (exists) {
+    const lst = fs.lstatSync(options.configPath);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing to modify symlinked client config "${options.configPath}".`);
+    }
     // Enforce MAX_CLIENT_CONFIG_BYTES before parsing and keep exact bytes for atomic backup (B-M3).
     rawOrig = readFileBounded(options.configPath, MAX_CLIENT_CONFIG_BYTES, "Client config");
     let parsed: unknown;
@@ -293,7 +393,10 @@ export function syncClientConfig(options: {
     );
   }
 
-  // Stage vault secret writes so failed parsing, backup, or validation never partially mutates the vault (B-M3).
+  // Detect old `keyweir run` entries missing `--grant` (without mutating them silently).
+  result.legacyRunEntries = findLegacyKeyweirRunEntries(servers);
+
+  // Stage vault secret writes so failed parsing, backup, or validation never partially mutates the vault (B-M3, R-3).
   const pendingVaultWrites: Array<{
     name: string;
     value: string;
@@ -307,6 +410,25 @@ export function syncClientConfig(options: {
     const existing = options.vault?.getSecret(h);
     return existing ? secretFingerprint(existing.value) : undefined;
   };
+
+  // Resolve target grant once (if supplied) for safe migration eligibility checks.
+  const requestedGrantName = options.grantName?.trim();
+  const targetGrant = requestedGrantName && options.vault
+    ? options.vault.getGrant(requestedGrantName)
+    : undefined;
+  let grantBlockReason: string | null = null;
+  if (!requestedGrantName) {
+    grantBlockReason =
+      "No --grant specified. Pass --grant <name> whose allowedSecrets covers the migrated handle(s) so the rewritten `keyweir run` entry can start.";
+  } else if (!targetGrant) {
+    grantBlockReason = `Grant "${requestedGrantName}" was not found in the vault.`;
+  } else if (targetGrant.revoked) {
+    grantBlockReason = `Grant "${targetGrant.name}" is revoked.`;
+  } else if (targetGrant.expiresAt && new Date(targetGrant.expiresAt).getTime() <= Date.now()) {
+    grantBlockReason = `Grant "${targetGrant.name}" has expired.`;
+  } else if (targetGrant.ephemeral || targetGrant.parentGrantId) {
+    grantBlockReason = `Grant "${targetGrant.name}" is an ephemeral run grant and cannot be used in MCP configs.`;
+  }
 
   // Optionally migrate plaintext API keys sitting inside other MCP server env blocks.
   if (options.migratePlaintext && options.vault) {
@@ -322,55 +444,197 @@ export function syncClientConfig(options: {
       }
       const envObj = entry.env;
       if (!envObj || typeof envObj !== "object" || Array.isArray(envObj)) continue;
-      let serverModified = false;
       const envMap = envObj as Record<string, unknown>;
+
+      // Stage hits per server so a skipped server leaves zero partial writes or edits.
+      const tentativeFp = new Map<string, string>();
+      const lookupWithTentative = (h: string): string | undefined => {
+        const local = tentativeFp.get(h);
+        if (local !== undefined) return local;
+        return lookupHandleFp(h);
+      };
+
+      const plaintextHits: Array<{
+        envKey: string;
+        envVal: string;
+        handle: string;
+        provider: string;
+        duplicate: boolean;
+      }> = [];
+      const existingRefs: Array<{
+        envKey: string;
+        handle: string;
+        provider: string;
+        valueLength: number;
+      }> = [];
+
+      const allowedSet = targetGrant ? new Set(targetGrant.allowedSecrets) : undefined;
+      const allVaultSecrets = options.vault.listSecrets();
       for (const [envKey, envVal] of Object.entries(envMap)) {
         if (FORBIDDEN_SERVER_KEYS.has(envKey)) continue;
-        if (typeof envVal !== "string" || envVal.startsWith(HANDLE_PREFIX)) continue;
+        if (typeof envVal !== "string") continue;
+        if (envVal.startsWith(HANDLE_PREFIX)) {
+          const refHandle = envVal.slice(HANDLE_PREFIX.length).trim().toLowerCase();
+          if (refHandle) {
+            const existingSec = options.vault.getSecret(refHandle);
+            existingRefs.push({
+              envKey,
+              handle: refHandle,
+              provider: existingSec?.provider ?? "custom",
+              valueLength: existingSec?.value.length ?? 0,
+            });
+          }
+          continue;
+        }
         // Scan as JSON property so generic quoted assignments match consistently with rawOrig scan (B-M3).
         const hits = scanText(JSON.stringify({ [envKey]: envVal }), options.configPath, "ai-config");
         if (hits.length === 0) continue;
         const hit = hits[0]!;
+        const fp = secretFingerprint(envVal);
+        // Reuse an existing vault handle with the identical secret fingerprint (preferring
+        // one already covered by targetGrant) so `scan --migrate` / `set` -> `grant create`
+        // -> `sync --migrate --grant` works cleanly without duplicate handles.
+        const matchedPreferred = allowedSet
+          ? allVaultSecrets.find((s) => s.fingerprint === fp && allowedSet.has(s.name))
+          : undefined;
+        const matchedAny = matchedPreferred ?? allVaultSecrets.find((s) => s.fingerprint === fp);
+        if (matchedAny) {
+          tentativeFp.set(matchedAny.name, fp);
+          plaintextHits.push({
+            envKey,
+            envVal,
+            handle: matchedAny.name,
+            provider: matchedAny.provider,
+            duplicate: true,
+          });
+          continue;
+        }
         const baseHandle = normalizeHandleName(
           `${serverName.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "mcp"}_${hit.suggestedHandle}`
         );
-        const fp = secretFingerprint(envVal);
-        const resolved = resolveUniqueHandle(baseHandle, fp, lookupHandleFp);
-        const handle = resolved.handle;
-        result.migratedSecrets.push({
-          serverName,
+        const resolved = resolveUniqueHandle(baseHandle, fp, lookupWithTentative);
+        tentativeFp.set(resolved.handle, fp);
+        plaintextHits.push({
           envKey,
-          handle,
-          maskedValue: maskSecret(envVal),
+          envVal,
+          handle: resolved.handle,
+          provider: hit.provider,
+          duplicate: resolved.status === "duplicate",
         });
-        if (!options.dryRun && resolved.status !== "duplicate") {
-          pendingVaultWrites.push({
-            name: handle,
-            value: envVal,
-            provider: hit.provider,
-            note: `Migrated from ${options.clientLabel} (${serverName}.${envKey})`,
-          });
-        }
-        stagedFingerprints.set(handle, fp);
-        envMap[envKey] = `${HANDLE_PREFIX}${handle}`;
-        serverModified = true;
       }
 
-      if (serverModified && typeof entry.command === "string" && entry.command !== "keyweir") {
-        const origCmd = entry.command;
-        const origArgs = Array.isArray(entry.args) ? entry.args.map(String) : [];
-        const inv = options.commandOverride ?? resolveKeyweirCommand();
-        entry.command = inv.command;
-        entry.args = [
-          ...inv.args,
-          "run",
-          // Propagate `--grant` to wrapped sibling MCP servers so they stay scoped (B-M3).
-          ...(options.grantName ? ["--grant", options.grantName] : []),
-          "--",
-          origCmd,
-          ...origArgs,
-        ];
+      if (plaintextHits.length === 0) continue;
+
+      if (typeof entry.command !== "string" || !entry.command.trim()) {
+        result.skippedServers.push({
+          serverName,
+          reason: "Left unchanged: entry has no command to wrap with `keyweir run`.",
+        });
+        continue;
       }
+
+      // Never double-wrap existing `keyweir run` entries (R-4).
+      if (isKeyweirRunInvocation(entry.command, entry.args)) {
+        continue;
+      }
+
+      const origCmd = entry.command;
+      const origArgs = Array.isArray(entry.args) ? entry.args.map(String) : [];
+
+      const allBindings = [
+        ...existingRefs.map((r) => ({ envKey: r.envKey, handle: r.handle, provider: r.provider, valueLength: r.valueLength })),
+        ...plaintextHits.map((p) => ({ envKey: p.envKey, handle: p.handle, provider: p.provider, valueLength: p.envVal.length })),
+      ];
+
+      // Check proxy-redirectability BEFORE checking grant presence/coverage so we never
+      // suggest adding a non-redirectable provider (e.g. GitHub) to a grant.
+      const envKeysUpper = new Set(Object.keys(envMap).map((k) => k.toUpperCase()));
+      const handlesByRedirectProvider = new Map<string, string>();
+      const proxyBlockers: string[] = [];
+      for (const b of allBindings) {
+        if (!canRedirectProviderBaseUrl(b.provider)) {
+          proxyBlockers.push(`provider "${b.provider}" (${b.envKey}) does not support base-URL redirection`);
+          continue;
+        }
+        const baseCfg = getProviderBaseUrlEnv(b.provider)!;
+        if (envKeysUpper.has(baseCfg.envVar.toUpperCase())) {
+          proxyBlockers.push(`${b.envKey} already sets a custom ${baseCfg.envVar}`);
+          continue;
+        }
+        const prevHandle = handlesByRedirectProvider.get(b.provider);
+        if (prevHandle && prevHandle !== b.handle) {
+          proxyBlockers.push(`multiple handles (${prevHandle}, ${b.handle}) share ${baseCfg.envVar}`);
+          continue;
+        }
+        handlesByRedirectProvider.set(b.provider, b.handle);
+      }
+
+      if (proxyBlockers.length > 0) {
+        result.skippedServers.push({
+          serverName,
+          reason:
+            `Left unchanged: ${proxyBlockers.join("; ")}. This server cannot be proxied through Keyweir, ` +
+            `and \`--inject-raw\` always requires a typed passphrase interactively. ` +
+            `Keep this server as-is (or use a separate OS user / HTTP bridge).`,
+        });
+        continue;
+      }
+
+      if (grantBlockReason || !targetGrant) {
+        result.skippedServers.push({
+          serverName,
+          reason: `Left unchanged: ${grantBlockReason} Needed handle(s): ${plaintextHits.map((h) => h.handle).join(", ")}.`,
+        });
+        continue;
+      }
+
+      const missingHandles = [...new Set(allBindings.map((b) => b.handle))].filter((h) => !allowedSet!.has(h));
+      if (missingHandles.length > 0) {
+        const missingInVault = missingHandles.filter((h) => !options.vault!.getSecret(h));
+        const hint =
+          missingInVault.length > 0
+            ? ` Import or add ${missingInVault.join(", ")} first (\`keyweir scan --ai-configs --migrate\` or \`keyweir set <handle>\`), create a grant covering ${missingHandles.join(", ")}, and re-run \`keyweir sync --migrate --grant <grant>\`.`
+            : ` Create a grant covering ${missingHandles.join(", ")} (\`keyweir grant create <grant> --secrets ${missingHandles.join(",")}\`) and re-run \`keyweir sync --migrate --grant <grant>\`.`;
+        result.skippedServers.push({
+          serverName,
+          reason: `Left unchanged: grant "${targetGrant.name}" does not cover handle(s): ${missingHandles.join(", ")}.${hint}`,
+        });
+        continue;
+      }
+
+      const inv = options.commandOverride ?? resolveKeyweirCommand();
+      const envArgs = allBindings.flatMap((b) => ["--env", `${b.envKey}=${b.handle}`]);
+
+      // Safe proxy mode: child receives only an ephemeral `kw_ag_` token + loopback proxy URL.
+      for (const p of plaintextHits) {
+        result.migratedSecrets.push({
+          serverName,
+          envKey: p.envKey,
+          handle: p.handle,
+          maskedValue: maskSecret(p.envVal),
+        });
+        if (!options.dryRun && !p.duplicate) {
+          pendingVaultWrites.push({
+            name: p.handle,
+            value: p.envVal,
+            provider: p.provider,
+            note: `Migrated from ${options.clientLabel} (${serverName}.${p.envKey})`,
+          });
+        }
+        stagedFingerprints.set(p.handle, secretFingerprint(p.envVal));
+        envMap[p.envKey] = `${HANDLE_PREFIX}${p.handle}`;
+      }
+      entry.command = inv.command;
+      entry.args = [
+        ...inv.args,
+        "run",
+        "--grant",
+        targetGrant.name,
+        ...envArgs,
+        "--",
+        origCmd,
+        ...origArgs,
+      ];
     }
   }
 
@@ -398,6 +662,11 @@ export function syncClientConfig(options: {
 
   if (options.dryRun && !options.vault && foundPlaintextLeaks.length > 0) {
     result.warning = `Dry run: ${foundPlaintextLeaks.length} potential plaintext secret(s) detected. Re-run with \`--migrate\` (or supply a vault) to encrypt backups and migrate keys safely.`;
+  }
+
+  // Verify admin passphrase BEFORE creating backups or mutating vault/config when migrating secrets.
+  if (!options.dryRun && options.vault && pendingVaultWrites.length > 0) {
+    options.vault.assertAdminPassphrase(options.adminPassphrase, "migrating secrets into the vault");
   }
 
   if (!options.dryRun) {
@@ -429,12 +698,22 @@ export function syncClientConfig(options: {
     }
 
     // Persist staged secrets only AFTER backup creation succeeds and BEFORE rewriting configPath (B-M3).
+    // Roll back any newly written handles on mid-loop failure so the vault is not left partially mutated (R-3).
     if (options.vault && pendingVaultWrites.length > 0) {
+      const writtenHandles: string[] = [];
       try {
         for (const item of pendingVaultWrites) {
-          options.vault.setSecret(item);
+          options.vault.setSecret(item, options.adminPassphrase!);
+          writtenHandles.push(item.name);
         }
       } catch (err) {
+        for (let i = writtenHandles.length - 1; i >= 0; i--) {
+          try {
+            options.vault.deleteSecret(writtenHandles[i]!, options.adminPassphrase!);
+          } catch {
+            // Best-effort rollback; preserve original error below.
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Migration failed while writing secrets to vault (${msg}). Client config "${options.configPath}" was left untouched${result.backupPath ? ` (encrypted backup saved at "${result.backupPath}")` : ""}.`
