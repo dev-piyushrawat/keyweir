@@ -396,6 +396,9 @@ if (hashParams.get("token")) {
 }
 
 let state = { secrets: [], grants: [], events: [], settings: {}, clients: [], proxyUrl: "" };
+let eventsBound = false;
+let pollTimer = null;
+let lastMintedGrantToken = "";
 const PROVIDER_HOSTS = {
   openai: "api.openai.com", anthropic: "api.anthropic.com",
   gemini: "generativelanguage.googleapis.com", openrouter: "openrouter.ai",
@@ -443,10 +446,12 @@ async function api(path, opts = {}) {
 function saveManualToken() {
   SESSION_TOKEN = document.getElementById("manualToken").value.trim();
   sessionStorage.setItem("kw_token", SESSION_TOKEN);
-  boot();
+  startAuthenticatedUi();
 }
 
 function bindStaticEvents() {
+  if (eventsBound) return;
+  eventsBound = true;
   document.getElementById("unlockBtn").addEventListener("click", saveManualToken);
   document.getElementById("refreshBtn").addEventListener("click", refreshAll);
   document.getElementById("killBtn").addEventListener("click", toggleKillSwitch);
@@ -481,6 +486,7 @@ function bindStaticEvents() {
     const action = target.getAttribute("data-action");
     const val = target.getAttribute("data-value") || "";
     if (action === "copy") copyText(val);
+    else if (action === "copy-minted-token") copyText(lastMintedGrantToken);
     else if (action === "delete-secret") deleteSecret(val);
     else if (action === "revoke-grant") revokeGrant(val);
     else if (action === "delete-grant") deleteGrant(val);
@@ -733,9 +739,9 @@ async function createGrant() {
   const rpmRaw = document.getElementById("grRpm").value.trim();
   const budgetRaw = document.getElementById("grBudget").value.trim();
   const ttlRaw = document.getElementById("grTtlHours").value.trim();
-  const maxRequestsPerMinute = rpmRaw === "" ? "unlimited" : Number(rpmRaw);
-  const maxBudgetUsd = budgetRaw === "" ? "unlimited" : Number(budgetRaw);
-  const ttlSeconds = ttlRaw === "" ? null : Number(ttlRaw) * 3600;
+  const maxRequestsPerMinute = rpmRaw === "" ? 60 : Number(rpmRaw);
+  const maxBudgetUsd = budgetRaw === "" ? 5 : Number(budgetRaw);
+  const ttlSeconds = ttlRaw === "" ? 24 * 3600 : Number(ttlRaw) * 3600;
   if (!name || !allowedSecrets.length) return toast("Enter a name and select at least one secret.");
   const adminPassphrase = await askAdminPassphrase("create grant " + name);
   if (!adminPassphrase) return;
@@ -743,11 +749,12 @@ async function createGrant() {
     method: "POST",
     body: JSON.stringify({ name, allowedSecrets, allowedHosts, maxRequestsPerMinute, maxBudgetUsd, ttlSeconds, adminPassphrase })
   });
+  lastMintedGrantToken = res.rawToken || "";
   const box = document.getElementById("grantTokenBox");
   showEl(box);
   box.innerHTML = '<strong>Copy this scoped grant token now (shown once only):</strong>' +
     '<div class="code-box mt-8">' + esc(res.rawToken) + '</div>' +
-    '<button class="btn btn-primary btn-sm mt-8" type="button" data-action="copy" data-value="' + esc(res.rawToken) + '">Copy Token</button>';
+    '<button class="btn btn-primary btn-sm mt-8" type="button" data-action="copy-minted-token">Copy Token</button>';
   toast("Grant minted for " + name);
   refreshAll();
 }
@@ -812,9 +819,7 @@ async function previewBridgeTemplate() {
   document.getElementById("bridgeJson").value = JSON.stringify(res, null, 2);
 }
 
-async function boot() {
-  bindStaticEvents();
-  applyProviderDefaults();
+async function startAuthenticatedUi() {
   if (!SESSION_TOKEN) {
     showEl(document.getElementById("lockScreen"));
     return;
@@ -823,10 +828,18 @@ async function boot() {
     await refreshAll();
     hideEl(document.getElementById("lockScreen"));
     showEl(document.getElementById("app"));
-    setInterval(refreshAll, 5000);
+    if (pollTimer === null) {
+      pollTimer = setInterval(refreshAll, 5000);
+    }
   } catch {
     // lock screen shown
   }
+}
+
+async function boot() {
+  bindStaticEvents();
+  applyProviderDefaults();
+  await startAuthenticatedUi();
 }
 boot();
 </script>
