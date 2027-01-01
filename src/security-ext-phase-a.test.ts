@@ -72,9 +72,12 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
       assert.equal(res.ok, false);
       assert.match(res.error ?? "", /non-cwd PATH/i);
 
-      // Verify CLI `keyweir mcp --bridge ... --allowed-executables` enforces the allowlist.
+      // Verify CLI `keyweir mcp --bridge ... --allowed-executables` blocks unapproved manifests,
+      // and after approval enforces the executable allowlist.
       const manifestPath = path.join(dir, "ext6.bridge.json");
       fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      const { approveBridgeFile } = await import("./bridge/approvals.js");
+      approveBridgeFile({ filePath: manifestPath, kind: "manifest", vault, adminPassphrase: TEST_PASS, home: dir });
       const grant = vault.createGrant({
         name: "ext6-g",
         allowedSecrets: [vault.setSecret({ name: "dummy", value: synthOpenAiKey("Ext6D") }, TEST_PASS).name],

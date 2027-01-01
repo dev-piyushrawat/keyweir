@@ -1154,14 +1154,15 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
         version: 1,
         name: "blender-studio-bridge",
         description:
-          "Safe headless Blender CLI bridge for inspecting, validating, and converting 3D assets with zero shell injection and workspace confinement.",
+          "Headless Blender CLI bridge for inspecting and converting 3D assets. Runs trusted code with the current OS user's permissions (not sandboxed); scripts and manifests require SHA-256 approval via `keyweir bridge approve`.",
         category: "3d",
         workspaceRoot: ".",
         tools: [
           {
             name: "blender_run_script",
             description:
-              "Runs a trusted Python script inside Blender in background mode on a workspace .blend file.",
+              "Runs an approved Python script (pinned by SHA-256) inside Blender in background mode with --factory-startup and --disable-autoexec. Executes trusted code as the current OS user (not sandboxed).",
+            requireConfirm: true,
             params: {
               blendFile: {
                 type: "path",
@@ -1171,7 +1172,7 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
               },
               scriptFile: {
                 type: "path",
-                description: "Relative path to the bpy Python script inside the workspace.",
+                description: "Relative path to the approved bpy Python script inside the workspace.",
                 required: true,
                 mustStayInside: true,
               },
@@ -1179,7 +1180,14 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
             action: {
               kind: "command",
               executable: "blender",
-              args: ["--background", "{{blendFile}}", "--python", "{{scriptFile}}"],
+              args: [
+                "--background",
+                "--factory-startup",
+                "--disable-autoexec",
+                "{{blendFile}}",
+                "--python",
+                "{{scriptFile}}",
+              ],
               timeoutMs: 120_000,
             },
             maxPerMinute: 12,
@@ -1203,13 +1211,14 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
         version: 1,
         name: "godot-gamedev-bridge",
         description:
-          "Safe Godot headless CLI bridge for validating scenes, running scripts, and exporting builds with confirmation gates.",
+          "Godot headless CLI bridge for validating scenes and exporting builds. Runs trusted code with the current OS user's permissions (not sandboxed).",
         category: "gamedev",
         workspaceRoot: ".",
         tools: [
           {
             name: "godot_check_project",
-            description: "Runs Godot headless editor import/check on the workspace project.",
+            description: "Runs Godot headless editor import/check on the workspace project (trusted code, not sandboxed; confirmation required).",
+            requireConfirm: true,
             params: {
               projectDir: {
                 type: "path",
@@ -1272,7 +1281,7 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
         version: 1,
         name: "meshy-3d-api-bridge",
         description:
-          "Zero-leak REST automation bridge injecting a Keyweir vault handle (`meshy`) without exposing the API key to the agent.",
+          "Scoped REST automation bridge injecting a Keyweir vault handle (`meshy`) on the proxy side with response scrubbing for accidental leaks.",
         category: "api",
         tools: [
           {
@@ -1332,13 +1341,14 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
         version: 1,
         name: "local-automation-bridge",
         description:
-          "Wrap any local Python or Node automation script as a key-isolated, schema-validated MCP tool.",
+          "Wrap a local Node automation script as a schema-validated MCP tool. Runs trusted code as the current OS user (not sandboxed); bind `secretEnv` explicitly only when needed (proxy-token mode by default).",
         category: "automation",
         workspaceRoot: ".",
         tools: [
           {
             name: "run_node_task",
-            description: "Runs a workspace Node.js script with vault key injection and scrubbed output.",
+            description: "Runs an approved workspace Node.js script as trusted code (not sandboxed).",
+            requireConfirm: true,
             params: {
               script: {
                 type: "path",
@@ -1356,9 +1366,6 @@ export function getBridgeTemplate(name: BridgeTemplateName): BridgeManifest {
               kind: "command",
               executable: "node",
               args: ["{{script}}", "{{inputArg}}"],
-              secretEnv: {
-                OPENAI_API_KEY: "openai",
-              },
               timeoutMs: 60_000,
             },
           },

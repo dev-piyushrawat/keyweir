@@ -5,6 +5,12 @@ import type { KeyweirVault } from "../vault/store.js";
 import type { AuditLogger } from "../vault/audit.js";
 import { runScrubbedCommand, runWithVault } from "../runner/exec.js";
 import {
+  MAX_APPROVED_SCRIPT_BYTES,
+  MAX_BRIDGE_MANIFEST_BYTES,
+  readAndHashFileBounded,
+  verifyApprovedFile,
+} from "./approvals.js";
+import {
   DEFAULT_RESERVATION_LEASE_MS,
   QuotaLedger,
   RateLimiter,
@@ -138,6 +144,58 @@ type PendingConfirmation = {
 
 const CONFIRM_TTL_MS = 2 * 60 * 1000;
 const MAX_PENDING_CONFIRMATIONS = 100;
+
+function isBlenderExecutable(exePath: string): boolean {
+  const base = path.basename(exePath).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, "");
+  return /^blender(?:[-_.]?\d+(?:\.\d+)*)?$/.test(base);
+}
+
+function enforceBlenderSafety(
+  resolvedArgs: string[],
+  workspaceRoot: string,
+  vaultHome: string
+): void {
+  let firstBlendIdx = -1;
+  let factoryIdx = -1;
+  let disableAutoexecIdx = -1;
+  const pythonScripts: string[] = [];
+
+  for (let i = 0; i < resolvedArgs.length; i++) {
+    const arg = resolvedArgs[i]!;
+    const lower = arg.toLowerCase();
+    if (arg === "--factory-startup" && factoryIdx === -1) factoryIdx = i;
+    if ((arg === "--disable-autoexec" || arg === "-Y") && disableAutoexecIdx === -1) {
+      disableAutoexecIdx = i;
+    }
+    if (firstBlendIdx === -1 && lower.endsWith(".blend")) {
+      firstBlendIdx = i;
+    }
+    if (arg === "--python-expr" || arg.startsWith("--python-expr=")) {
+      throw new Error("Inline Blender `--python-expr` is blocked; use an approved .py script file with `keyweir bridge approve --kind script`.");
+    }
+    if (arg === "--python" || arg === "-P") {
+      const script = resolvedArgs[i + 1];
+      if (!script) throw new Error(`Blender flag "${arg}" requires a script path.`);
+      pythonScripts.push(script);
+    } else if (arg.startsWith("--python=")) {
+      pythonScripts.push(arg.slice("--python=".length));
+    }
+  }
+
+  if (firstBlendIdx !== -1) {
+    if (factoryIdx === -1 || factoryIdx > firstBlendIdx) {
+      throw new Error("Blender invocations opening a .blend file must pass `--factory-startup` before the .blend argument.");
+    }
+    if (disableAutoexecIdx === -1 || disableAutoexecIdx > firstBlendIdx) {
+      throw new Error("Blender invocations opening a .blend file must pass `--disable-autoexec` before the .blend argument.");
+    }
+  }
+
+  for (const scriptArg of pythonScripts) {
+    const resolvedScript = resolveContainedPath(scriptArg, workspaceRoot);
+    verifyApprovedFile(resolvedScript, "script", MAX_APPROVED_SCRIPT_BYTES, vaultHome);
+  }
+}
 
 export class BridgeRunner {
   private readonly manifest: BridgeManifest;
@@ -507,6 +565,9 @@ export class BridgeRunner {
             throw new Error(`Node bridge tool "${tool.name}" is missing a script path argument.`);
           }
           resolvedArgs[0] = resolveContainedPath(scriptArg, workspaceRoot);
+        }
+        if (isBlenderExecutable(executableToRun)) {
+          enforceBlenderSafety(resolvedArgs, workspaceRoot, params.vault.home);
         }
         const exeHasSep = executableToRun.includes("/") || executableToRun.includes("\\");
         if (exeHasSep) {
@@ -1044,12 +1105,18 @@ export class BridgeRunner {
   }
 }
 
-export function loadBridgeManifest(manifestPath: string): {
+export function loadBridgeManifest(
+  manifestPath: string,
+  options?: { home?: string; requireApproval?: boolean }
+): {
   manifest: BridgeManifest;
   manifestDir: string;
 } {
-  const abs = path.resolve(manifestPath);
-  const raw = JSON.parse(fs.readFileSync(abs, "utf8")) as unknown;
+  const requireApproval = options?.requireApproval !== false;
+  const info = requireApproval
+    ? verifyApprovedFile(manifestPath, "manifest", MAX_BRIDGE_MANIFEST_BYTES, options?.home)
+    : readAndHashFileBounded(manifestPath, MAX_BRIDGE_MANIFEST_BYTES, "Bridge manifest");
+  const raw = JSON.parse(info.buf.toString("utf8")) as unknown;
   const manifest = validateBridgeManifest(raw);
-  return { manifest, manifestDir: path.dirname(abs) };
+  return { manifest, manifestDir: path.dirname(info.realPath) };
 }

@@ -24,6 +24,12 @@ import {
   type BridgeTemplateName,
 } from "./bridge/manifest.js";
 import { BridgeRunner, loadBridgeManifest } from "./bridge/runner.js";
+import {
+  approveBridgeFile,
+  listBridgeApprovals,
+  revokeBridgeApproval,
+  type ApprovalKind,
+} from "./bridge/approvals.js";
 import { detectClients, resolveUniqueHandle, syncClientConfig } from "./sync/clients.js";
 import { atomicWriteFile } from "./vault/crypto.js";
 import { matchesKnownSecretPattern, scrubErrorText } from "./security/scrub.js";
@@ -88,6 +94,9 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   "bridge init": { valueFlags: ["template", "out"], booleanFlags: ["force", "help"] },
   "bridge from-openapi": { valueFlags: ["secret", "base-url", "out"], booleanFlags: ["force", "help"] },
   "bridge validate": { booleanFlags: ["help"] },
+  "bridge approve": { valueFlags: ["kind"], booleanFlags: ["help"] },
+  "bridge approvals": { booleanFlags: ["json", "help"] },
+  "bridge revoke-approval": { booleanFlags: ["help"] },
   halt: { valueFlags: ["reason"], booleanFlags: ["help"] },
   resume: { booleanFlags: ["help"] },
   audit: { booleanFlags: ["help"] },
@@ -299,6 +308,10 @@ USAGE
                                                    Templates: blender-headless, godot-cli, rest-api, script-runner
   keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]
   keyweir bridge validate <manifest.json>          Validate a bridge manifest
+  keyweir bridge approve <path> [--kind manifest|script]
+                                                   Pin a manifest or Blender script by SHA-256 (requires passphrase)
+  keyweir bridge approvals [--json]                List approved manifests and scripts
+  keyweir bridge revoke-approval <path>            Revoke a SHA-256 approval
 
   keyweir halt [--reason <text>]                   Emergency global kill switch ON
   keyweir resume                                   Emergency global kill switch OFF
@@ -794,7 +807,7 @@ async function main(): Promise<void> {
         "allowed-executables"
       );
       if (typeof flags.bridge === "string") {
-        const { manifest, manifestDir } = loadBridgeManifest(flags.bridge);
+        const { manifest, manifestDir } = loadBridgeManifest(flags.bridge, { home });
         bridges.push(
           new BridgeRunner(
             manifest,
@@ -831,6 +844,10 @@ async function main(): Promise<void> {
       if (targets.length === 0) {
         console.log("No matching AI client config files detected. Pass --client <claude-desktop|claude-code|cursor|gemini-cli|windsurf|vscode>.");
         return;
+      }
+      if (typeof flags.bridge === "string") {
+        // Refuse to register an unapproved or tampered bridge manifest in AI client configs.
+        loadBridgeManifest(flags.bridge, { home });
       }
       for (const c of targets) {
         const res = syncClientConfig({
@@ -907,11 +924,56 @@ async function main(): Promise<void> {
       }
       if (sub === "validate") {
         const file = positionals[0] ?? "keyweir.bridge.json";
-        const { manifest } = loadBridgeManifest(file);
+        const { manifest } = loadBridgeManifest(file, { home, requireApproval: false });
         console.log(`VALID: "${manifest.name}" (${manifest.tools.length} tool(s))`);
         return;
       }
-      throw new Error("Usage: keyweir bridge <init|from-openapi|validate>");
+      if (sub === "approve") {
+        const target = positionals[0];
+        if (!target) throw new Error("Usage: keyweir bridge approve <path> [--kind manifest|script]");
+        const kindRaw = typeof flags.kind === "string" ? flags.kind.trim().toLowerCase() : (target.toLowerCase().endsWith(".json") ? "manifest" : "script");
+        if (kindRaw !== "manifest" && kindRaw !== "script") {
+          throw new Error('Invalid --kind value. Use "manifest" or "script".');
+        }
+        const adminPass = await promptAdminPassphrase(`approving bridge ${kindRaw}`);
+        const vault = KeyweirVault.open({ home, passphrase: adminPass });
+        activeSecretsProvider = () => vault.getAllSecretsInternal();
+        const entry = approveBridgeFile({
+          filePath: target,
+          kind: kindRaw as ApprovalKind,
+          vault,
+          adminPassphrase: adminPass,
+          home,
+        });
+        audit.log({ kind: "vault_op", detail: `Approved bridge ${entry.kind} ${entry.path} (sha256:${entry.sha256.slice(0, 12)})` });
+        console.log(`Approved ${entry.kind}: ${entry.path}\nSHA-256: ${entry.sha256}`);
+        return;
+      }
+      if (sub === "approvals") {
+        const list = listBridgeApprovals(home);
+        if (flags.json) {
+          console.log(JSON.stringify(list, null, 2));
+          return;
+        }
+        if (list.length === 0) {
+          console.log("No approved bridge manifests or scripts.");
+          return;
+        }
+        for (const e of list) {
+          console.log(`${e.kind.padEnd(8)}  ${e.sha256.slice(0, 16)}…  ${e.path}`);
+        }
+        return;
+      }
+      if (sub === "revoke-approval") {
+        const target = positionals[0];
+        if (!target) throw new Error("Usage: keyweir bridge revoke-approval <path>");
+        const ok = revokeBridgeApproval(target, home);
+        if (!ok) throw new Error(`No approval found for "${target}".`);
+        audit.log({ kind: "vault_op", detail: `Revoked bridge approval for ${target}` });
+        console.log(`Revoked approval for ${target}`);
+        return;
+      }
+      throw new Error("Usage: keyweir bridge <init|from-openapi|validate|approve|approvals|revoke-approval>");
     }
 
     case "doctor": {
