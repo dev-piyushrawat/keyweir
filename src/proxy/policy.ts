@@ -1,187 +1,44 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import type { AgentGrant, SecretEntry, TokenPricing, VaultSettings } from "../types.js";
+import type { AgentGrant, SecretEntry, VaultSettings } from "../types.js";
 import { isHostAllowed } from "../security/netguard.js";
 import { atomicWriteFile } from "../vault/crypto.js";
 import { isPidAlive, withFileLock } from "../vault/lock.js";
-import { estimateRequestCostUsd } from "../vault/providers.js";
 import {
   assertNonNegativeFiniteNumber,
   validateGrantRecord,
   type KeyweirVault,
 } from "../vault/store.js";
+import { QuotaReservations, RateLimiter } from "./rate-limiter.js";
+import {
+  DEFAULT_LLM_FALLBACK_USD,
+  DEFAULT_LLM_RESERVE_MIN_USD,
+  DEFAULT_RESERVATION_LEASE_MS,
+  DEFAULT_UNKNOWN_PROVIDER_FALLBACK_USD,
+  DEFAULT_UNKNOWN_PROVIDER_RESERVE_USD,
+  computeConservativePreflightUsd,
+  computeFallbackCostUsd,
+  computePotentialBillingFallbackUsd,
+  isPreConnectNetworkError,
+} from "./pricing-preflight.js";
+
+export {
+  RateLimiter,
+  QuotaReservations,
+  DEFAULT_LLM_RESERVE_MIN_USD,
+  DEFAULT_LLM_FALLBACK_USD,
+  DEFAULT_UNKNOWN_PROVIDER_RESERVE_USD,
+  DEFAULT_UNKNOWN_PROVIDER_FALLBACK_USD,
+  DEFAULT_RESERVATION_LEASE_MS,
+  computeConservativePreflightUsd,
+  computeFallbackCostUsd,
+  isPreConnectNetworkError,
+  computePotentialBillingFallbackUsd,
+};
 
 export type PolicyDecision =
   | { allowed: true; grant: AgentGrant; secret: SecretEntry }
   | { allowed: false; status: number; reason: string };
-
-/**
- * Budget semantics (N-H2):
- * Keyweir enforces a **conservative estimated maximum**, not an exact provider-side
- * hard billing cap (because actual upstream token consumption is unknown until the
- * provider finishes responding). Before dispatch, Keyweir atomically reserves a
- * conservative preflight estimate in a cross-process locked ledger (`quotas.json`).
- * When remaining budget is smaller than the conservative estimate (and `strictBudget`
- * is false), Keyweir reserves the *entire* remaining budget so at most ONE request
- * may run in flight until reconciliation finishes, preventing concurrent bursts from
- * multiplying overspend. Always pair with provider-side hard billing caps.
- */
-export const DEFAULT_LLM_RESERVE_MIN_USD = 0.005;
-export const DEFAULT_LLM_FALLBACK_USD = 0.005;
-export const DEFAULT_UNKNOWN_PROVIDER_RESERVE_USD = 0.05;
-export const DEFAULT_UNKNOWN_PROVIDER_FALLBACK_USD = 0.01;
-export const DEFAULT_RESERVATION_LEASE_MS = 180_000;
-const DEFAULT_ASSUMED_OUTPUT_TOKENS = 2048;
-const MAX_PARSED_OUTPUT_TOKENS = 131_072;
-
-const LLM_PROVIDERS = new Set([
-  "openai",
-  "anthropic",
-  "gemini",
-  "openrouter",
-  "groq",
-  "xai",
-  "deepseek",
-  "mistral",
-]);
-
-function validateRateLimitState(raw: unknown): Record<string, number[]> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Corrupted rate limit state: expected JSON object.");
-  }
-  const out: Record<string, number[]> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!Array.isArray(v) || v.some((t) => typeof t !== "number" || !Number.isFinite(t) || t < 0)) {
-      throw new Error(`Corrupted rate limit state entry for "${k}".`);
-    }
-    out[k] = v as number[];
-  }
-  return out;
-}
-
-/**
- * Sliding-window rate limiter per grant (60-second window).
- * Persisted via lock-protected JSON (`statePath`) and fails closed on corrupt state (N-H3, N-M7).
- */
-export class RateLimiter {
-  private readonly windows = new Map<string, number[]>();
-  private readonly statePath: string | undefined;
-
-  constructor(statePath?: string) {
-    this.statePath = statePath;
-  }
-
-  private loadState(): Record<string, number[]> {
-    if (!this.statePath || !fs.existsSync(this.statePath)) return {};
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(fs.readFileSync(this.statePath, "utf8"));
-    } catch {
-      throw new Error(
-        `Corrupted rate limit state at "${this.statePath}"; refusing to fail open.`
-      );
-    }
-    return validateRateLimitState(parsed);
-  }
-
-  checkAndConsume(
-    grantId: string,
-    maxPerMinute: number,
-    nowMs = Date.now(),
-    unlimited = false
-  ): boolean {
-    if (unlimited) return true;
-    const limit = assertNonNegativeFiniteNumber(maxPerMinute, "maxRequestsPerMinute", {
-      integer: true,
-    });
-    if (limit === 0) return false;
-    const cutoff = nowMs - 60_000;
-
-    if (this.statePath) {
-      return withFileLock(`${this.statePath}.lock`, () => {
-        const state = this.loadState();
-        const arr = (state[grantId] ?? []).filter((t) => t > cutoff);
-        if (arr.length >= limit) {
-          state[grantId] = arr;
-          atomicWriteFile(this.statePath!, JSON.stringify(state));
-          return false;
-        }
-        arr.push(nowMs);
-        state[grantId] = arr;
-        for (const [k, v] of Object.entries(state)) {
-          const filtered = v.filter((t) => t > cutoff);
-          if (filtered.length === 0) delete state[k];
-          else state[k] = filtered;
-        }
-        atomicWriteFile(this.statePath!, JSON.stringify(state));
-        return true;
-      });
-    }
-
-    const arr = (this.windows.get(grantId) ?? []).filter((t) => t > cutoff);
-    if (arr.length >= limit) {
-      this.windows.set(grantId, arr);
-      return false;
-    }
-    arr.push(nowMs);
-    this.windows.set(grantId, arr);
-    return true;
-  }
-
-  remaining(
-    grantId: string,
-    maxPerMinute: number,
-    nowMs = Date.now(),
-    unlimited = false
-  ): number {
-    if (unlimited) return Infinity;
-    const limit = assertNonNegativeFiniteNumber(maxPerMinute, "maxRequestsPerMinute", {
-      integer: true,
-    });
-    if (limit === 0) return 0;
-    const cutoff = nowMs - 60_000;
-    const source = this.statePath
-      ? (this.loadState()[grantId] ?? [])
-      : (this.windows.get(grantId) ?? []);
-    return Math.max(0, limit - source.filter((t) => t > cutoff).length);
-  }
-}
-
-/**
- * In-memory reservation tracker retained for backward compatibility and single-process callers.
- * For cross-process atomic enforcement across Proxy, MCP, and Bridge, use `QuotaLedger`.
- */
-export class QuotaReservations {
-  private readonly active = new Map<string, { requests: number; spendUsd: number }>();
-
-  get(grantId: string): { requests: number; spendUsd: number } {
-    return this.active.get(grantId) ?? { requests: 0, spendUsd: 0 };
-  }
-
-  reserve(grantId: string, addRequests: number, addSpendUsd: number): () => void {
-    const reqDelta = assertNonNegativeFiniteNumber(addRequests, "addRequests", { integer: true });
-    const spendDelta = assertNonNegativeFiniteNumber(addSpendUsd, "addSpendUsd");
-    const cur = this.get(grantId);
-    const next = {
-      requests: cur.requests + reqDelta,
-      spendUsd: Number((cur.spendUsd + spendDelta).toFixed(6)),
-    };
-    this.active.set(grantId, next);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const latest = this.get(grantId);
-      const remReq = Math.max(0, latest.requests - reqDelta);
-      const remSpend = Math.max(0, Number((latest.spendUsd - spendDelta).toFixed(6)));
-      if (remReq === 0 && remSpend === 0) {
-        this.active.delete(grantId);
-      } else {
-        this.active.set(grantId, { requests: remReq, spendUsd: remSpend });
-      }
-    };
-  }
-}
 
 export type ActiveQuotaReservation = {
   id: string;
@@ -909,114 +766,4 @@ export function evaluateGrantPolicy(params: {
   }
 
   return { allowed: true, grant, secret: secret as SecretEntry };
-}
-
-function parseMaxOutputTokensFromBody(body: Buffer | undefined): number | undefined {
-  if (!body || body.byteLength === 0 || body.byteLength > 512 * 1024) return undefined;
-  try {
-    const parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return undefined;
-    const candidates = [
-      parsed.max_tokens,
-      parsed.max_completion_tokens,
-      parsed.max_output_tokens,
-      (parsed.generationConfig as Record<string, unknown> | undefined)?.maxOutputTokens,
-    ];
-    for (const c of candidates) {
-      if (typeof c === "number" && Number.isSafeInteger(c) && c > 0) {
-        return Math.min(c, MAX_PARSED_OUTPUT_TOKENS);
-      }
-    }
-  } catch {
-    // Non-JSON or malformed request body; use conservative default output token reserve.
-  }
-  return undefined;
-}
-
-/**
- * Computes a conservative preflight USD reservation before upstream dispatch (N-H2).
- * Never returns `$0.00` for non-LLM or unpriced providers when a budget cap is active.
- */
-export function computeConservativePreflightUsd(params: {
-  provider: string;
-  customPricing?: TokenPricing;
-  requestBody?: Buffer;
-}): number {
-  const { provider, customPricing, requestBody } = params;
-  const isKnownLlm = LLM_PROVIDERS.has(provider);
-
-  if (customPricing || isKnownLlm) {
-    const bodyBytes = requestBody?.byteLength ?? 0;
-    const estInputTokens = Math.max(256, Math.ceil(bodyBytes / 3));
-    const estOutputTokens = parseMaxOutputTokensFromBody(requestBody) ?? DEFAULT_ASSUMED_OUTPUT_TOKENS;
-    const est = estimateRequestCostUsd(provider, estInputTokens, estOutputTokens, customPricing);
-    return Math.max(DEFAULT_LLM_RESERVE_MIN_USD, est);
-  }
-
-  return DEFAULT_UNKNOWN_PROVIDER_RESERVE_USD;
-}
-
-/**
- * Conservative minimum fallback charge when an HTTP 2xx response omits usage metadata
- * or pricing is unknown so budgeted grants cannot get infinite free calls (H-7, N-H2).
- */
-export function computeFallbackCostUsd(
-  provider: string,
-  statusCode: number,
-  hasBudgetCap = false
-): number {
-  if (statusCode < 200 || statusCode >= 300) return 0;
-  if (LLM_PROVIDERS.has(provider)) {
-    return DEFAULT_LLM_FALLBACK_USD;
-  }
-  return hasBudgetCap ? DEFAULT_UNKNOWN_PROVIDER_FALLBACK_USD : 0;
-}
-
-const PRE_CONNECT_ERROR_CODES = new Set([
-  "ECONNREFUSED",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-]);
-
-export function isPreConnectNetworkError(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  return typeof code === "string" && PRE_CONNECT_ERROR_CODES.has(code);
-}
-
-/**
- * Computes conservative fallback billing whenever request bytes may have reached
- * the provider (e.g., abort before headers on non-idempotent methods, corrupt gzip/Brotli,
- * blocked binary payload, or decode failure — FA-M3). Never reports `$0.00` for
- * potentially billed LLM or capped requests.
- */
-export function computePotentialBillingFallbackUsd(params: {
-  provider: string;
-  method: string;
-  statusCode?: number;
-  hasBudgetCap: boolean;
-  reservedUsd: number;
-  responseReceived: boolean;
-  error?: unknown;
-}): number {
-  const { provider, method, statusCode, hasBudgetCap, reservedUsd, responseReceived, error } = params;
-  if (!responseReceived && isPreConnectNetworkError(error)) {
-    return 0;
-  }
-  const upperMethod = method.toUpperCase();
-  const nonIdempotent = upperMethod === "POST" || upperMethod === "PUT" || upperMethod === "PATCH" || upperMethod === "DELETE";
-  if (responseReceived) {
-    const code = statusCode ?? 200;
-    if (code >= 200 && code < 300) {
-      const baseFallback = computeFallbackCostUsd(provider, code, hasBudgetCap);
-      return hasBudgetCap ? Math.max(reservedUsd, baseFallback) : baseFallback;
-    }
-    return 0;
-  }
-  if (nonIdempotent) {
-    const baseFallback = computeFallbackCostUsd(provider, 200, hasBudgetCap);
-    return hasBudgetCap ? Math.max(reservedUsd, baseFallback) : baseFallback;
-  }
-  return 0;
 }
