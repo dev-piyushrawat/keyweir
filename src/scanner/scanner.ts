@@ -35,6 +35,7 @@ const DETECTION_RULES: DetectionRule[] = [
   { id: "meshy-key", provider: "meshy", severity: "high", regex: /\bmsy_[A-Za-z0-9]{24,}\b/g },
   { id: "deepseek-generic", provider: "deepseek", severity: "high", regex: /\bDEEPSEEK_API_KEY\s*[:=]\s*["']?([A-Za-z0-9_-]{24,})["']?/g, group: 1 },
   { id: "private-key-pem", provider: "pem", severity: "critical", regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/g },
+  { id: "keyweir-grant-token", provider: "keyweir", severity: "critical", regex: /\bkw_ag_[A-Za-z0-9_-]{16,}\b/g },
 ];
 
 const GENERIC_KEY_SUFFIXES = [
@@ -174,7 +175,12 @@ function scanAssignmentsLinear(
       const keyName = content.slice(kStart, kEnd + 1);
       const upperKey = keyName.toUpperCase();
       const genericKeyMatch = isGenericSecretKeyName(upperKey);
-      const dotenvKeyMatch = delimIsEquals && kStart === lineStart && isDotenvSecretKeyName(upperKey);
+      let dotenvLinePrefixOk = false;
+      if (delimIsEquals) {
+        const prefix = content.slice(lineStart, kStart);
+        dotenvLinePrefixOk = /^\s*(?:export\s+)?$/.test(prefix);
+      }
+      const dotenvKeyMatch = delimIsEquals && dotenvLinePrefixOk && isDotenvSecretKeyName(upperKey);
 
       if (!genericKeyMatch && !dotenvKeyMatch) {
         pos += 1;
