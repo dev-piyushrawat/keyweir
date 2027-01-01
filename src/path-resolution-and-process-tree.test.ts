@@ -156,9 +156,8 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
       assert.notEqual(rRevoke.status, 0);
       assert.equal((rRevoke.stderr ?? "").includes(sk), false);
 
-      const rSet = spawnSync(process.execPath, [CLI_JS, "set", sk, "--value-stdin"], {
+      const rSet = spawnSync(process.execPath, [CLI_JS, "set", sk], {
         env,
-        input: "placeholder-value-1234",
         encoding: "utf8",
         windowsHide: true,
       });

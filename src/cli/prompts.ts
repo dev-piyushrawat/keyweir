@@ -74,7 +74,7 @@ export function printHelp(): void {
 
 USAGE
   keyweir init [--trust-device] [--force]         Initialize encrypted AES-256-GCM vault
-  keyweir set <handle> [--value-stdin] [--hosts a,b] [--provider <p>]
+  keyweir set <handle> [--hosts a,b] [--provider <p>]
   keyweir list                                     List masked vault handles (never values)
   keyweir rm <handle>                              Delete a secret handle
 

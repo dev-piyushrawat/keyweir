@@ -201,7 +201,7 @@ When running `keyweir mcp`, agents receive:
 |---|---|
 | `keyweir --version` (`-v`) / `--help` (`-h`) | Print CLI version or usage reference |
 | `keyweir init [--trust-device] [--force]` | Create encrypted AES-256-GCM vault in `~/.keyweir/vault.enc.json` |
-| `keyweir set <handle> [--value-stdin] [--hosts a,b] [--provider p] [--note text]` | Seal or rotate an API key (hidden TTY prompt or stdin) |
+| `keyweir set <handle> [--hosts a,b] [--provider p] [--note text]` | Seal or rotate an API key (hidden interactive TTY prompt) |
 | `keyweir list [--json]` | List masked handles & fingerprints (never values) |
 | `keyweir rm <handle>` | Remove a secret handle and prune it from grants |
 | `keyweir scan [dir] [--ai-configs] [--all] [--json] [--fail-on-leak] [--migrate]` | Detect exposed keys in repos and editor configs |

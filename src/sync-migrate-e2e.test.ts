@@ -142,7 +142,10 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       });
       assert.equal(ngRes.migratedSecrets.length, 0);
       assert.equal(ngRes.skippedServers.length, 2);
-      assert.match(ngRes.skippedServers[0]!.reason, /--grant/i);
+      assert.match(ngRes.skippedServers.find((s) => s.serverName === "oa")!.reason, /--grant/i);
+      const ngGhReason = ngRes.skippedServers.find((s) => s.serverName === "gh")!.reason;
+      assert.match(ngGhReason, /cannot be proxied/i);
+      assert.equal(/--grant|grant create/i.test(ngGhReason), false, `Must not suggest adding GitHub to a grant: ${ngGhReason}`);
       const noGrantParsed = JSON.parse(fs.readFileSync(noGrantCfg, "utf8")) as { mcpServers: Record<string, ServerConfigEntry> };
       assert.equal((await launchEntryNoTty(noGrantParsed.mcpServers.oa!, launchEnv)).status, 0);
       assert.equal(JSON.parse(fs.readFileSync(oaOut, "utf8")).val, oaKey);
@@ -175,7 +178,10 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       });
       assert.equal(bgRes.migratedSecrets.length, 0);
       assert.equal(bgRes.skippedServers.length, 2);
-      assert.match(bgRes.skippedServers[0]!.reason, /does not cover handle/i);
+      assert.match(bgRes.skippedServers.find((s) => s.serverName === "oa")!.reason, /does not cover handle/i);
+      const bgGhReason = bgRes.skippedServers.find((s) => s.serverName === "gh")!.reason;
+      assert.match(bgGhReason, /cannot be proxied/i);
+      assert.equal(/--grant|grant create|cover/i.test(bgGhReason), false, `Must not suggest adding GitHub to a grant: ${bgGhReason}`);
       const badGrantParsed = JSON.parse(fs.readFileSync(badGrantCfg, "utf8")) as { mcpServers: Record<string, ServerConfigEntry> };
       assert.equal((await launchEntryNoTty(badGrantParsed.mcpServers.oa!, launchEnv)).status, 0);
       assert.equal(JSON.parse(fs.readFileSync(oaOut, "utf8")).val, oaKey);
@@ -225,6 +231,11 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
         keyweirHome: dir,
       });
       assert.equal(goodRes.skippedServers.length, 3);
+      for (const name of ["oacustom", "oadual", "gh"]) {
+        const reason = goodRes.skippedServers.find((s) => s.serverName === name)!.reason;
+        assert.match(reason, /cannot be proxied/i, `Expected cannot-be-proxied message for ${name}: ${reason}`);
+        assert.equal(/--grant|grant create/i.test(reason), false, `Must not suggest adding ${name} to a grant: ${reason}`);
+      }
       assert.match(goodRes.skippedServers.find((s) => s.serverName === "oacustom")!.reason, /already sets a custom OPENAI_BASE_URL/i);
       assert.match(goodRes.skippedServers.find((s) => s.serverName === "oadual")!.reason, /multiple handles/i);
       assert.match(goodRes.skippedServers.find((s) => s.serverName === "gh")!.reason, /base-URL redirection/i);
@@ -260,6 +271,7 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
         ["run", "approvals"],
         ["run", "revoke-approval", "raw_0123456789abcdef"],
         ["sync", "--migrate", "--approve-raw"],
+        ["set", "foo", "--value-stdin"],
       ];
       for (const argv of removedCliCases) {
         const res = spawnSync(process.execPath, [CLI_JS, ...argv], {

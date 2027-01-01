@@ -541,33 +541,13 @@ export function syncClientConfig(options: {
       const origCmd = entry.command;
       const origArgs = Array.isArray(entry.args) ? entry.args.map(String) : [];
 
-      if (grantBlockReason || !targetGrant) {
-        result.skippedServers.push({
-          serverName,
-          reason: `Left unchanged: ${grantBlockReason} Needed handle(s): ${plaintextHits.map((h) => h.handle).join(", ")}.`,
-        });
-        continue;
-      }
-
       const allBindings = [
         ...existingRefs.map((r) => ({ envKey: r.envKey, handle: r.handle, provider: r.provider, valueLength: r.valueLength })),
         ...plaintextHits.map((p) => ({ envKey: p.envKey, handle: p.handle, provider: p.provider, valueLength: p.envVal.length })),
       ];
-      const missingHandles = [...new Set(allBindings.map((b) => b.handle))].filter((h) => !allowedSet!.has(h));
-      if (missingHandles.length > 0) {
-        const missingInVault = missingHandles.filter((h) => !options.vault!.getSecret(h));
-        const hint =
-          missingInVault.length > 0
-            ? ` Import or add ${missingInVault.join(", ")} first (\`keyweir scan --ai-configs --migrate\` or \`keyweir set <handle>\`), create a grant covering ${missingHandles.join(", ")}, and re-run \`keyweir sync --migrate --grant <grant>\`.`
-            : ` Create a grant covering ${missingHandles.join(", ")} (\`keyweir grant create <grant> --secrets ${missingHandles.join(",")}\`) and re-run \`keyweir sync --migrate --grant <grant>\`.`;
-        result.skippedServers.push({
-          serverName,
-          reason: `Left unchanged: grant "${targetGrant.name}" does not cover handle(s): ${missingHandles.join(", ")}.${hint}`,
-        });
-        continue;
-      }
 
-      // Determine whether ALL bindings in this server can safely use proxy base-URL redirection.
+      // Check proxy-redirectability BEFORE checking grant presence/coverage so we never
+      // suggest adding a non-redirectable provider (e.g. GitHub) to a grant.
       const envKeysUpper = new Set(Object.keys(envMap).map((k) => k.toUpperCase()));
       const handlesByRedirectProvider = new Map<string, string>();
       const proxyBlockers: string[] = [];
@@ -589,54 +569,72 @@ export function syncClientConfig(options: {
         handlesByRedirectProvider.set(b.provider, b.handle);
       }
 
-      const inv = options.commandOverride ?? resolveKeyweirCommand();
-      const envArgs = allBindings.flatMap((b) => ["--env", `${b.envKey}=${b.handle}`]);
-
-      if (proxyBlockers.length === 0) {
-        // Safe proxy mode: child receives only an ephemeral `kw_ag_` token + loopback proxy URL.
-        for (const p of plaintextHits) {
-          result.migratedSecrets.push({
-            serverName,
-            envKey: p.envKey,
-            handle: p.handle,
-            maskedValue: maskSecret(p.envVal),
-          });
-          if (!options.dryRun && !p.duplicate) {
-            pendingVaultWrites.push({
-              name: p.handle,
-              value: p.envVal,
-              provider: p.provider,
-              note: `Migrated from ${options.clientLabel} (${serverName}.${p.envKey})`,
-            });
-          }
-          stagedFingerprints.set(p.handle, secretFingerprint(p.envVal));
-          envMap[p.envKey] = `${HANDLE_PREFIX}${p.handle}`;
-        }
-        entry.command = inv.command;
-        entry.args = [
-          ...inv.args,
-          "run",
-          "--grant",
-          targetGrant.name,
-          ...envArgs,
-          "--",
-          origCmd,
-          ...origArgs,
-        ];
+      if (proxyBlockers.length > 0) {
+        result.skippedServers.push({
+          serverName,
+          reason:
+            `Left unchanged: ${proxyBlockers.join("; ")}. This server cannot be proxied through Keyweir, ` +
+            `and \`--inject-raw\` always requires a typed passphrase interactively. ` +
+            `Keep this server as-is (or use a separate OS user / HTTP bridge).`,
+        });
         continue;
       }
 
-      // Non-redirectable (or custom base URL / duplicate-provider handles): leave unchanged.
-      // `--inject-raw` always requires typing the vault passphrase interactively, so Keyweir
-      // does not rewrite non-redirectable servers into non-interactive raw-key launchers.
-      result.skippedServers.push({
-        serverName,
-        reason:
-          `Left unchanged: ${proxyBlockers.join("; ")}. Keyweir only migrates servers into proxy mode automatically; ` +
-          `servers that need the real key cannot run non-interactively with \`--inject-raw\` (which always requires a typed passphrase). ` +
-          `Keep this server as-is, run it manually with \`keyweir run --grant ${targetGrant.name} ${envArgs.join(" ")} --inject-raw -- ${origCmd}${origArgs.length ? " " + origArgs.join(" ") : ""}\`, ` +
-          `or use a separate OS user / HTTP bridge.`,
-      });
+      if (grantBlockReason || !targetGrant) {
+        result.skippedServers.push({
+          serverName,
+          reason: `Left unchanged: ${grantBlockReason} Needed handle(s): ${plaintextHits.map((h) => h.handle).join(", ")}.`,
+        });
+        continue;
+      }
+
+      const missingHandles = [...new Set(allBindings.map((b) => b.handle))].filter((h) => !allowedSet!.has(h));
+      if (missingHandles.length > 0) {
+        const missingInVault = missingHandles.filter((h) => !options.vault!.getSecret(h));
+        const hint =
+          missingInVault.length > 0
+            ? ` Import or add ${missingInVault.join(", ")} first (\`keyweir scan --ai-configs --migrate\` or \`keyweir set <handle>\`), create a grant covering ${missingHandles.join(", ")}, and re-run \`keyweir sync --migrate --grant <grant>\`.`
+            : ` Create a grant covering ${missingHandles.join(", ")} (\`keyweir grant create <grant> --secrets ${missingHandles.join(",")}\`) and re-run \`keyweir sync --migrate --grant <grant>\`.`;
+        result.skippedServers.push({
+          serverName,
+          reason: `Left unchanged: grant "${targetGrant.name}" does not cover handle(s): ${missingHandles.join(", ")}.${hint}`,
+        });
+        continue;
+      }
+
+      const inv = options.commandOverride ?? resolveKeyweirCommand();
+      const envArgs = allBindings.flatMap((b) => ["--env", `${b.envKey}=${b.handle}`]);
+
+      // Safe proxy mode: child receives only an ephemeral `kw_ag_` token + loopback proxy URL.
+      for (const p of plaintextHits) {
+        result.migratedSecrets.push({
+          serverName,
+          envKey: p.envKey,
+          handle: p.handle,
+          maskedValue: maskSecret(p.envVal),
+        });
+        if (!options.dryRun && !p.duplicate) {
+          pendingVaultWrites.push({
+            name: p.handle,
+            value: p.envVal,
+            provider: p.provider,
+            note: `Migrated from ${options.clientLabel} (${serverName}.${p.envKey})`,
+          });
+        }
+        stagedFingerprints.set(p.handle, secretFingerprint(p.envVal));
+        envMap[p.envKey] = `${HANDLE_PREFIX}${p.handle}`;
+      }
+      entry.command = inv.command;
+      entry.args = [
+        ...inv.args,
+        "run",
+        "--grant",
+        targetGrant.name,
+        ...envArgs,
+        "--",
+        origCmd,
+        ...origArgs,
+      ];
     }
   }
 

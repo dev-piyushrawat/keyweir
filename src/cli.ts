@@ -101,17 +101,15 @@ async function main(): Promise<void> {
 
     case "set": {
       const handle = positionals[0];
-      if (!handle) throw new Error("Usage: keyweir set <handle> [--value-stdin]");
+      if (!handle) throw new Error("Usage: keyweir set <handle> [--hosts a,b] [--provider <p>]");
       const adminPass = await promptAdminPassphrase("adding or overwriting a secret");
       const vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPass });
       activeSecretsProvider = () => vault.getAllSecretsInternal();
       let val: string;
-      if (flags["value-stdin"]) {
-        val = fs.readFileSync(0, "utf8").replace(/\r?\n$/, "");
-      } else if (typeof flags.value === "string") {
+      if (typeof flags.value === "string") {
         // Warn loudly when --value is used since CLI arguments leak into shell history/process table (M-7).
         console.error(
-          "Warning: passing secrets via --value exposes them in shell history and process listings. Prefer interactive prompt or --value-stdin."
+          "Warning: passing secrets via --value exposes them in shell history and process listings. Prefer the hidden interactive prompt."
         );
         val = flags.value;
       } else {

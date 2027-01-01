@@ -32,7 +32,7 @@ const SUBCOMMAND_COMMANDS = new Set(["grant", "bridge", "audit"]);
 export const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   help: { booleanFlags: ["help"] },
   init: { booleanFlags: ["trust-device", "force", "help"] },
-  set: { valueFlags: ["value", "hosts", "provider", "note"], booleanFlags: ["value-stdin", "help"] },
+  set: { valueFlags: ["value", "hosts", "provider", "note"], booleanFlags: ["help"] },
   list: { booleanFlags: ["json", "help"] },
   rm: { booleanFlags: ["help"] },
   scan: { booleanFlags: ["ai-configs", "all", "json", "fail-on-leak", "migrate", "help"] },

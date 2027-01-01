@@ -158,7 +158,7 @@ describe("Task 2: Passphrase protection for widening actions", () => {
 
       const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
       const blockedCmds: Array<[string[], string?]> = [
-        [["set", "second", "--value-stdin"], `${synthKey("T2Sec")}\n`],
+        [["set", "second"], undefined],
         [["rm", "openai"], undefined],
         [["grant", "create", "evil", "--secrets", "openai"], undefined],
         [["resume"], undefined],
