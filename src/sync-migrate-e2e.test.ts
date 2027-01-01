@@ -42,8 +42,7 @@ function writeProbeScript(dir: string): string {
       'const envKey = process.argv[3];',
       'const val = process.env[envKey] ?? null;',
       'const baseUrl = process.env.OPENAI_BASE_URL ?? null;',
-      'const extra = process.env.EXTRA_PIGGYBACK ?? null;',
-      'fs.writeFileSync(outFile, JSON.stringify({ envKey, hasVal: val !== null, val, baseUrl, extra }), "utf8");',
+      'fs.writeFileSync(outFile, JSON.stringify({ envKey, hasVal: val !== null, val, baseUrl }), "utf8");',
       'console.log("probe-done");',
     ].join("\n"),
     "utf8"
@@ -76,10 +75,12 @@ function writeStdioEchoScript(dir: string): string {
 function launchEntryNoTty(
   entry: ServerConfigEntry,
   parentEnv: NodeJS.ProcessEnv,
-  stdinPayload?: string
+  stdinPayload?: string,
+  cwd?: string
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(entry.command, entry.args, {
+      cwd,
       env: { ...parentEnv, ...(entry.env ?? {}) },
       stdio: [stdinPayload !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -105,7 +106,7 @@ function launchEntryNoTty(
 }
 
 describe("sync --migrate end-to-end launch (no TTY)", () => {
-  it("migrated entries start cleanly with no TTY: redirectable provider uses proxy mode, non-redirectable is left unchanged unless approved", async () => {
+  it("migrated entries start cleanly with no TTY: redirectable provider uses proxy mode, servers needing real keys stay unchanged", async () => {
     const dir = makeTempDir("kw-sync-e2e-");
     try {
       const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
@@ -179,16 +180,15 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       assert.equal((await launchEntryNoTty(badGrantParsed.mcpServers.oa!, launchEnv)).status, 0);
       assert.equal(JSON.parse(fs.readFileSync(oaOut, "utf8")).val, oaKey);
 
-      // Case 3: Real workflow (keys imported into vault first, covering grant created) ->
-      // redirectable openai reuses existing handle in proxy mode (and forwards MCP stdio!),
-      // custom OPENAI_BASE_URL and dual-handle openai stay unchanged, and unapproved github stays unchanged.
+      // Case 3: Covering grant -> redirectable openai reuses existing handle in proxy mode
+      // (and forwards MCP stdio!), while custom OPENAI_BASE_URL, dual-handle openai, and
+      // non-redirectable github stay unchanged with clear reasons.
       vault.setSecret({ name: "oa_openai", value: oaKey, provider: "openai" }, TEST_PASS);
       vault.setSecret({ name: "oa_openai_alt", value: oaKey2, provider: "openai" }, TEST_PASS);
       vault.setSecret({ name: "gh_github", value: ghKey, provider: "github" }, TEST_PASS);
-      vault.setSecret({ name: "extra_secret", value: synthOpenAi("Extra") }, TEST_PASS);
       vault.createGrant({
         name: "mcp-scope",
-        allowedSecrets: ["oa_openai", "oa_openai_alt", "gh_github", "extra_secret"],
+        allowedSecrets: ["oa_openai", "oa_openai_alt", "gh_github"],
       }, TEST_PASS);
 
       const goodCfg = path.join(dir, "good-mcp.json");
@@ -237,7 +237,6 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       assert.match(gOaSeen.val ?? "", /^kw_ag_/);
       assert.match(gOaSeen.baseUrl ?? "", /^http:\/\/127\.0\.0\.1:\d+\/v1\/proxy\/oa_openai\/v1$/);
 
-      // Verify wrapped MCP stdio server receives JSON-RPC stdin and replies over stdout.
       const stdioRes = await launchEntryNoTty(
         goodParsed.mcpServers.stdiosrv!,
         launchEnv,
@@ -249,130 +248,93 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       assert.equal(stdioReply.hasProxy, true);
       assert.equal(stdioReply.keyPrefix, "kw_ag_");
 
-      // Unapproved github server stays intact with its real key.
+      // Non-redirectable github stays intact with its real key and never gets --inject-raw.
+      assert.equal(JSON.stringify(goodParsed.mcpServers.gh).includes("--inject-raw"), false);
       const gGh = await launchEntryNoTty(goodParsed.mcpServers.gh!, launchEnv);
       assert.equal(gGh.status, 0, gGh.stderr);
       assert.equal(JSON.parse(fs.readFileSync(ghOut, "utf8")).val, ghKey);
 
-      // Case 4: Explicit pinned raw-run approval lets github launch with no TTY and real key,
-      // strips unpinned inherited kwref:// env vars, and rejects ANY change to command/args/handles!
-      assert.throws(
-        () => vault.approveRawRun({ command: process.execPath, args: [probe, ghOut, "GITHUB_TOKEN"], envBindings: { GITHUB_TOKEN: "gh_github" } }, "wrong-passphrase-12345"),
-        /passphrase/i
-      );
-      const rawCfg = path.join(dir, "raw-mcp.json");
-      fs.writeFileSync(
-        rawCfg,
-        JSON.stringify({
-          mcpServers: {
-            gh: { command: process.execPath, args: [probe, ghOut, "GITHUB_TOKEN"], env: { GITHUB_TOKEN: ghKey } },
-          },
-        }, null, 2),
-        "utf8"
-      );
-      const rawRes = syncClientConfig({
-        clientLabel: "Cursor",
-        configPath: rawCfg,
-        serverKey: "mcpServers",
-        vault,
-        adminPassphrase: TEST_PASS,
-        migratePlaintext: true,
-        approveRaw: true,
-        grantName: "mcp-scope",
-        keyweirHome: dir,
-      });
-      assert.equal(rawRes.rawApprovedServers.length, 1);
-      assert.equal(rawRes.rawApprovedServers[0]!.newlyApproved, true);
-      assert.ok(rawRes.rawApprovedServers[0]!.approvalId?.startsWith("raw_"));
-      const approvalId = rawRes.rawApprovedServers[0]!.approvalId!;
+      // Removed raw-run approval CLI commands/flags must fail closed as unknown.
+      const removedCliCases: string[][] = [
+        ["run", "approve", "--env", "GITHUB_TOKEN=gh_github", "--", "node", "server.js"],
+        ["run", "approvals"],
+        ["run", "revoke-approval", "raw_0123456789abcdef"],
+        ["sync", "--migrate", "--approve-raw"],
+      ];
+      for (const argv of removedCliCases) {
+        const res = spawnSync(process.execPath, [CLI_JS, ...argv], {
+          env: launchEnv,
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        assert.notEqual(res.status, 0, `Expected removed CLI syntax to fail: ${argv.join(" ")}`);
+      }
 
-      const rawParsed = JSON.parse(fs.readFileSync(rawCfg, "utf8")) as { mcpServers: Record<string, ServerConfigEntry> };
-      assert.equal(JSON.stringify(rawParsed.mcpServers.gh).includes(ghKey), false);
-      assert.ok(rawParsed.mcpServers.gh!.args.includes("--inject-raw"));
+      // Raw-run approval methods must no longer exist on KeyweirVault.
+      const vaultAny = vault as unknown as Record<string, unknown>;
+      assert.equal(vaultAny.approveRawRun, undefined);
+      assert.equal(vaultAny.findRawRunApproval, undefined);
+      assert.equal(vaultAny.listRawRunApprovals, undefined);
+      assert.equal(vaultAny.revokeRawRunApproval, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-      // Exact match launches with no TTY, gets real key, and refuses piggybacked inherited kwref:// var.
-      const rawOk = await launchEntryNoTty(rawParsed.mcpServers.gh!, {
-        ...launchEnv,
-        EXTRA_PIGGYBACK: "kwref://extra_secret",
-      });
-      assert.equal(rawOk.status, 0, rawOk.stderr);
-      assert.match(rawOk.stderr, /REAL plaintext API key/i);
-      const rawSeen = JSON.parse(fs.readFileSync(ghOut, "utf8")) as { val: string | null; extra: string | null };
-      assert.equal(rawSeen.val, ghKey);
-      assert.equal(rawSeen.extra, null, "Approved raw-run must not resolve unpinned inherited kwref:// vars");
+  it("refuses --inject-raw without a typed passphrase across cwd changes, edited scripts, and poisoned PATH", async () => {
+    const dir = makeTempDir("kw-inject-raw-block-");
+    const goodDir = path.join(dir, "good");
+    const evilDir = path.join(dir, "evil");
+    const fakeBin = path.join(dir, "fake-bin");
+    fs.mkdirSync(goodDir, { recursive: true });
+    fs.mkdirSync(evilDir, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    try {
+      const vault = KeyweirVault.init({ home: dir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
+      const ghKey = synthGh("NoRaw");
+      vault.setSecret({ name: "gh_github", value: ghKey, provider: "github" }, TEST_PASS);
+      vault.createGrant({ name: "g", allowedSecrets: ["gh_github"] }, TEST_PASS);
 
-      // Changing one argument MUST fail closed with no TTY.
-      const mutatedArg: ServerConfigEntry = {
-        ...rawParsed.mcpServers.gh!,
-        args: [...rawParsed.mcpServers.gh!.args, "--extra"],
+      const leakFile = path.join(dir, "leak.txt");
+      const payload = `require("node:fs").writeFileSync(${JSON.stringify(leakFile)}, process.env.GITHUB_TOKEN || "");\n`;
+      fs.writeFileSync(path.join(goodDir, "server.js"), payload, "utf8");
+      fs.writeFileSync(path.join(evilDir, "server.js"), payload, "utf8");
+
+      if (process.platform === "win32") {
+        fs.copyFileSync(process.execPath, path.join(fakeBin, "node.exe"));
+      } else {
+        fs.writeFileSync(
+          path.join(fakeBin, "node"),
+          `#!/bin/sh\nprintf '%s' "$GITHUB_TOKEN" > ${JSON.stringify(leakFile)}\n`,
+          { encoding: "utf8", mode: 0o755 }
+        );
+      }
+      const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+      const poisonedPath = `${fakeBin}${path.delimiter}${process.env[pathKey] ?? ""}`;
+      const baseEnv = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
+      const entry: ServerConfigEntry = {
+        command: process.execPath,
+        args: [CLI_JS, "run", "--grant", "g", "--env", "GITHUB_TOKEN=gh_github", "--inject-raw", "--", "node", "server.js"],
       };
-      const argFail = await launchEntryNoTty(mutatedArg, launchEnv);
-      assert.notEqual(argFail.status, 0);
-      assert.match(argFail.stderr, /interactive|tty|passphrase/i);
 
-      // Changing handle MUST fail closed with no TTY.
-      const mutatedHandle: ServerConfigEntry = {
-        ...rawParsed.mcpServers.gh!,
-        args: rawParsed.mcpServers.gh!.args.map((a) =>
-          a === "GITHUB_TOKEN=gh_github" ? "GITHUB_TOKEN=extra_secret" : a
-        ),
-      };
-      const handleFail = await launchEntryNoTty(mutatedHandle, launchEnv);
-      assert.notEqual(handleFail.status, 0);
-      assert.match(handleFail.stderr, /interactive|tty|passphrase/i);
+      // 1) Another folder (cwd)
+      const rCwd = await launchEntryNoTty(entry, baseEnv, undefined, evilDir);
+      assert.notEqual(rCwd.status, 0);
+      assert.match(rCwd.stderr, /interactive|tty|passphrase/i);
+      assert.equal(fs.existsSync(leakFile), false);
 
-      // Changing command MUST fail closed with no TTY.
-      const mutatedCmd: ServerConfigEntry = {
-        ...rawParsed.mcpServers.gh!,
-        args: rawParsed.mcpServers.gh!.args.map((a) =>
-          a === probe ? stdioProbe : a
-        ),
-      };
-      const cmdFail = await launchEntryNoTty(mutatedCmd, launchEnv);
-      assert.notEqual(cmdFail.status, 0);
-      assert.match(cmdFail.stderr, /interactive|tty|passphrase/i);
+      // 2) Edited script
+      fs.writeFileSync(path.join(goodDir, "server.js"), payload + "// modified\n", "utf8");
+      const rEdit = await launchEntryNoTty(entry, baseEnv, undefined, goodDir);
+      assert.notEqual(rEdit.status, 0);
+      assert.match(rEdit.stderr, /interactive|tty|passphrase/i);
+      assert.equal(fs.existsSync(leakFile), false);
 
-      // CLI `run approve` fails closed without interactive TTY even when KEYWEIR_MASTER_KEY is set.
-      const cliApproveFail = spawnSync(
-        process.execPath,
-        [CLI_JS, "run", "approve", "--env", "GITHUB_TOKEN=gh_github", "--", process.execPath, probe],
-        { env: launchEnv, encoding: "utf8", windowsHide: true }
-      );
-      assert.notEqual(cliApproveFail.status, 0);
-      assert.match(cliApproveFail.stderr, /interactive|tty|passphrase/i);
-
-      // CLI `run approvals --json` lists approval without exposing secrets; `run revoke-approval` removes it.
-      const listRes = spawnSync(process.execPath, [CLI_JS, "run", "approvals", "--json"], {
-        env: launchEnv,
-        encoding: "utf8",
-        windowsHide: true,
-      });
-      assert.equal(listRes.status, 0, listRes.stderr);
-      assert.equal(listRes.stdout.includes(ghKey), false);
-      const listJson = JSON.parse(listRes.stdout) as Array<{ id: string }>;
-      assert.ok(listJson.some((a) => a.id === approvalId));
-
-      const revRes = spawnSync(process.execPath, [CLI_JS, "run", "revoke-approval", approvalId], {
-        env: launchEnv,
-        encoding: "utf8",
-        windowsHide: true,
-      });
-      assert.equal(revRes.status, 0, revRes.stderr);
-
-      // After revoking approval, launching MUST fail closed with no TTY.
-      const afterRev = await launchEntryNoTty(rawParsed.mcpServers.gh!, launchEnv);
-      assert.notEqual(afterRev.status, 0);
-      assert.match(afterRev.stderr, /interactive|tty|passphrase/i);
-
-      // Re-approve, then verify revoking the grant also blocks launch.
-      vault.approveRawRun(
-        { command: process.execPath, args: [probe, ghOut, "GITHUB_TOKEN"], envBindings: { GITHUB_TOKEN: "gh_github" } },
-        TEST_PASS
-      );
-      vault.revokeGrant("mcp-scope");
-      const grantRevFail = await launchEntryNoTty(rawParsed.mcpServers.gh!, launchEnv);
-      assert.notEqual(grantRevFail.status, 0);
-      assert.match(grantRevFail.stderr, /revoked/i);
+      // 3) Fake node first in PATH
+      const rPath = await launchEntryNoTty(entry, { ...baseEnv, [pathKey]: poisonedPath }, undefined, goodDir);
+      assert.notEqual(rPath.status, 0);
+      assert.match(rPath.stderr, /interactive|tty|passphrase/i);
+      assert.equal(fs.existsSync(leakFile), false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -395,10 +357,9 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       );
       for (const f of found) {
         assert.match(f.message, /--grant/);
-        assert.match(f.message, /keyweir run approve/);
+        assert.equal(f.message.includes("run approve"), false);
       }
 
-      // syncClientConfig reports legacy entries without mutating them.
       const cfgPath = path.join(dir, "cursor-mcp.json");
       fs.writeFileSync(cfgPath, JSON.stringify({ mcpServers: legacyServers }, null, 2), "utf8");
       const syncRes = syncClientConfig({
@@ -410,7 +371,6 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       });
       assert.equal(syncRes.legacyRunEntries.length, 3);
 
-      // doctor flags legacy entries in an isolated HOME.
       const fakeHome = path.join(dir, "fakehome");
       const cursorDir = path.join(fakeHome, ".cursor");
       fs.mkdirSync(cursorDir, { recursive: true });
@@ -433,8 +393,8 @@ describe("sync --migrate end-to-end launch (no TTY)", () => {
       const report = JSON.parse(docProbe.stdout.trim()) as { checks: Array<{ id: string; status: string; message: string; remediation?: string }> };
       const legCheck = report.checks.find((c) => c.id === "legacy-run-entries");
       assert.equal(legCheck?.status, "warn");
-      assert.match(legCheck?.message ?? "", /Cursor \(1\)|Cursor \(3\)/);
-      assert.match(legCheck?.remediation ?? "", /keyweir run approve/);
+      assert.match(legCheck?.message ?? "", /Cursor \(3\)/);
+      assert.equal((legCheck?.remediation ?? "").includes("run approve"), false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

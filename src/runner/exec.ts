@@ -12,7 +12,7 @@ import {
 import { KeyweirProxyServer } from "../proxy/server.js";
 import { PROVIDERS } from "../vault/providers.js";
 import { StreamingScrubber, matchesKnownSecretPattern } from "../security/scrub.js";
-import type { RawRunApproval, SecretEntry } from "../types.js";
+import type { SecretEntry } from "../types.js";
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   FORBIDDEN_PARENT_ENV_KEYS,
@@ -245,27 +245,8 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     throw new Error(reason);
   }
 
-  let approvedRawEntry: RawRunApproval | null = null;
   if (opts.injectRaw) {
-    if (opts.adminPassphrase) {
-      opts.vault.assertAdminPassphrase(opts.adminPassphrase, "raw secret injection");
-    } else if (bindingEntries.length > 0 && !opts.allowUnscrubbableShortSecret) {
-      if (!opts.grantNameOrId?.trim()) {
-        throw new Error(
-          "`--grant <name>` is required for approved raw-run execution."
-        );
-      }
-      approvedRawEntry = opts.vault.findRawRunApproval({
-        command: opts.command,
-        args: opts.args,
-        envBindings: opts.envBindings ?? {},
-      });
-      if (!approvedRawEntry) {
-        opts.vault.assertAdminPassphrase(opts.adminPassphrase, "raw secret injection");
-      }
-    } else {
-      opts.vault.assertAdminPassphrase(opts.adminPassphrase, "raw secret injection");
-    }
+    opts.vault.assertAdminPassphrase(opts.adminPassphrase, "raw secret injection");
   } else if (!isZeroSecretBridgeCall && !opts.grantNameOrId?.trim()) {
     throw new Error(
       "A grant is required for `runWithVault()` / `keyweir run` (`--grant <name>`). Create a scoped grant with `keyweir grant create` first."
@@ -283,12 +264,10 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     if (grant.expiresAt && new Date(grant.expiresAt).getTime() <= Date.now()) {
       throw new Error(`Grant "${grant.name}" has expired.`);
     }
-    if ((!opts.injectRaw || approvedRawEntry) && !isZeroSecretBridgeCall) {
+    if (!opts.injectRaw && !isZeroSecretBridgeCall) {
       if (grant.ephemeral || grant.parentGrantId) {
         throw new Error("Cannot run a child process using an ephemeral run grant token.");
       }
-    }
-    if (!opts.injectRaw && !isZeroSecretBridgeCall) {
       if (!grant.unlimitedRequests && grant.requestsUsed >= grant.maxRequestsTotal) {
         throw new Error(`Grant "${grant.name}" reached its total request cap (${grant.maxRequestsTotal}).`);
       }
@@ -349,60 +328,50 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
   }
 
   if (opts.injectRaw) {
-    if (approvedRawEntry) {
-      // Approved raw-run injects ONLY the exact pinned env bindings; never piggyback
-      // extra inherited `kwref://` env vars from the caller environment.
-      for (const [envKey, envVal] of Object.entries(childEnv)) {
-        if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
-          delete childEnv[envKey];
-        }
-      }
-    } else {
-      // Interactive passphrase-authorized `--inject-raw` also resolves `kwref://` references.
-      const refSources: Array<[string, string | undefined]> = [
-        ...Object.entries(process.env).filter(
-          ([k, v]) =>
-            !FORBIDDEN_PARENT_ENV_KEYS.has(k.toUpperCase()) &&
-            typeof v === "string" &&
-            v.startsWith(HANDLE_PREFIX)
-        ),
-        ...Object.entries(childEnv).filter(
-          ([, v]) => typeof v === "string" && v.startsWith(HANDLE_PREFIX)
-        ),
-      ];
+    // Only in explicit `--inject-raw` mode: resolve `kwref://` references and inject plaintext into child RAM.
+    const refSources: Array<[string, string | undefined]> = [
+      ...Object.entries(process.env).filter(
+        ([k, v]) =>
+          !FORBIDDEN_PARENT_ENV_KEYS.has(k.toUpperCase()) &&
+          typeof v === "string" &&
+          v.startsWith(HANDLE_PREFIX)
+      ),
+      ...Object.entries(childEnv).filter(
+        ([, v]) => typeof v === "string" && v.startsWith(HANDLE_PREFIX)
+      ),
+    ];
 
-      for (const [envKey, envVal] of refSources) {
-        if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
-          const rawHandle = envVal.slice(HANDLE_PREFIX.length).trim();
-          if (matchesKnownSecretPattern(rawHandle)) {
-            throw new Error(
-              `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted).`
-            );
-          }
-          const handle = rawHandle.toLowerCase();
-          if (allowedSet && !allowedSet.has(handle)) {
-            opts.audit.log({
-              kind: "exec_blocked",
-              grantId,
-              grantName,
-              secretName: handle,
-              detail: opts.command,
-              blockedReason: `Grant "${grantName}" cannot access "${handle}".`,
-            });
-            throw new Error(`Grant "${grantName}" is not authorized to use "${handle}".`);
-          }
-          const secret = opts.vault.getSecret(handle);
-          if (!secret) {
-            throw new Error(`Referenced secret handle "${handle}" (from ${envKey}) not found.`);
-          }
-          if (secret.value.length < 6 && !opts.allowUnscrubbableShortSecret) {
-            throw new Error(
-              `Refusing to inject secret "${handle}" (< 6 chars cannot be reliably scrubbed). Pass --allow-unscrubbable-short-secret to override.`
-            );
-          }
-          childEnv[envKey] = secret.value;
-          injectedHandles.push(handle);
+    for (const [envKey, envVal] of refSources) {
+      if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
+        const rawHandle = envVal.slice(HANDLE_PREFIX.length).trim();
+        if (matchesKnownSecretPattern(rawHandle)) {
+          throw new Error(
+            `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted).`
+          );
         }
+        const handle = rawHandle.toLowerCase();
+        if (allowedSet && !allowedSet.has(handle)) {
+          opts.audit.log({
+            kind: "exec_blocked",
+            grantId,
+            grantName,
+            secretName: handle,
+            detail: opts.command,
+            blockedReason: `Grant "${grantName}" cannot access "${handle}".`,
+          });
+          throw new Error(`Grant "${grantName}" is not authorized to use "${handle}".`);
+        }
+        const secret = opts.vault.getSecret(handle);
+        if (!secret) {
+          throw new Error(`Referenced secret handle "${handle}" (from ${envKey}) not found.`);
+        }
+        if (secret.value.length < 6 && !opts.allowUnscrubbableShortSecret) {
+          throw new Error(
+            `Refusing to inject secret "${handle}" (< 6 chars cannot be reliably scrubbed). Pass --allow-unscrubbable-short-secret to override.`
+          );
+        }
+        childEnv[envKey] = secret.value;
+        injectedHandles.push(handle);
       }
     }
 
@@ -725,7 +694,7 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     statusCode: exitCode,
     latencyMs: durationMs,
     redactionCount: redactionCount || undefined,
-    detail: approvedRawEntry ? `${opts.command} [approved-raw:${approvedRawEntry.id}]` : opts.command,
+    detail: opts.command,
   });
 
   return {

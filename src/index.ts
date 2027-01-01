@@ -38,7 +38,6 @@ export {
 } from "./vault/providers.js";
 export {
   KeyweirVault,
-  computeRawRunDigest,
   normalizeHandleName,
   validateGrantRecord,
   assertNonNegativeFiniteNumber,
@@ -133,7 +132,6 @@ export {
   type DetectedClient,
   type SyncClientResult,
   type SyncSkippedServer,
-  type SyncRawApprovedServer,
   type LegacyRunEntry,
   type DetectClientsOptions,
 } from "./sync/clients.js";

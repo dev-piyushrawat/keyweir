@@ -142,15 +142,6 @@ export type SyncSkippedServer = {
   reason: string;
 };
 
-export type SyncRawApprovedServer = {
-  serverName: string;
-  command: string;
-  args: string[];
-  handles: string[];
-  approvalId?: string;
-  newlyApproved: boolean;
-};
-
 export type LegacyRunEntry = {
   serverName: string;
   command: string;
@@ -173,7 +164,6 @@ export type SyncClientResult = {
     maskedValue: string;
   }>;
   skippedServers: SyncSkippedServer[];
-  rawApprovedServers: SyncRawApprovedServer[];
   legacyRunEntries: LegacyRunEntry[];
 };
 
@@ -306,8 +296,9 @@ export function findLegacyKeyweirRunEntries(servers: Record<string, unknown>): L
         message:
           `Server "${serverName}" uses an old \`keyweir run\` entry without \`--grant\`, which fails to start in v0.2.0. ` +
           `Fix it by adding \`--grant <grant> --env VAR=<handle>\` before \`--\` for proxy-redirectable providers ` +
-          `(openai, anthropic, gemini, openrouter, groq, xai, deepseek, mistral). For programs that need the real key, ` +
-          `approve the exact command with \`keyweir run approve --env VAR=<handle> -- <cmd> [args...]\` and pass \`--grant <grant> --env VAR=<handle> --inject-raw\`.`,
+          `(openai, anthropic, gemini, openrouter, groq, xai, deepseek, mistral). Servers that need the real key ` +
+          `cannot run non-interactively via \`--inject-raw\` (which always requires a typed passphrase); keep their ` +
+          `original config command or run them manually in an interactive terminal.`,
       });
     }
   }
@@ -319,9 +310,8 @@ export function findLegacyKeyweirRunEntries(servers: Record<string, unknown>): L
  * plaintext secrets in sibling MCP server `env` blocks into the encrypted Keyweir vault.
  *
  * Proxy mode is used ONLY for providers whose base URL can be redirected and when `--grant`
- * covers every migrated handle. Servers that need the real key require explicit approval
- * (pinned to exact command, arguments, and handles); otherwise they are left unchanged with
- * an explanation in `result.skippedServers`.
+ * covers every migrated handle. Servers that need the real key are left unchanged with
+ * an explanation in `result.skippedServers` (`--inject-raw` always requires a typed passphrase).
  */
 export function syncClientConfig(options: {
   clientLabel: string;
@@ -330,7 +320,6 @@ export function syncClientConfig(options: {
   vault?: KeyweirVault;
   adminPassphrase?: string;
   migratePlaintext?: boolean;
-  approveRaw?: boolean;
   dryRun?: boolean;
   grantName?: string;
   bridgePath?: string;
@@ -344,7 +333,6 @@ export function syncClientConfig(options: {
     addedKeyweir: false,
     migratedSecrets: [],
     skippedServers: [],
-    rawApprovedServers: [],
     legacyRunEntries: [],
   };
 
@@ -408,19 +396,12 @@ export function syncClientConfig(options: {
   // Detect old `keyweir run` entries missing `--grant` (without mutating them silently).
   result.legacyRunEntries = findLegacyKeyweirRunEntries(servers);
 
-  // Stage vault secret writes & raw-run approvals so failed parsing, backup, or validation
-  // never partially mutates the vault (B-M3, R-3).
+  // Stage vault secret writes so failed parsing, backup, or validation never partially mutates the vault (B-M3, R-3).
   const pendingVaultWrites: Array<{
     name: string;
     value: string;
     provider: string;
     note: string;
-  }> = [];
-  const pendingRawApprovals: Array<{
-    command: string;
-    args: string[];
-    envBindings: Record<string, string>;
-    serverName: string;
   }> = [];
   const stagedFingerprints = new Map<string, string>();
   const lookupHandleFp = (h: string): string | undefined => {
@@ -645,83 +626,17 @@ export function syncClientConfig(options: {
         continue;
       }
 
-      // Non-redirectable (needs the real key): require explicit raw-run approval pinned to
-      // the exact command, arguments, and handles.
-      const shortSecret = allBindings.find((b) => b.valueLength > 0 && b.valueLength < 6);
-      if (shortSecret) {
-        result.skippedServers.push({
-          serverName,
-          reason: `Left unchanged: ${proxyBlockers.join("; ")}, and "${shortSecret.handle}" is shorter than 6 characters (cannot be reliably scrubbed in raw mode).`,
-        });
-        continue;
-      }
-
-      const rawEnvBindings: Record<string, string> = {};
-      for (const b of allBindings) {
-        rawEnvBindings[b.envKey] = b.handle;
-      }
-      const existingApproval = options.vault.findRawRunApproval({
-        command: origCmd,
-        args: origArgs,
-        envBindings: rawEnvBindings,
-      });
-
-      if (!existingApproval && !options.approveRaw) {
-        result.skippedServers.push({
-          serverName,
-          reason:
-            `Left unchanged: ${proxyBlockers.join("; ")}. Giving this program the real key requires explicit approval pinned to its exact command, arguments, and handles ` +
-            `(re-run with \`keyweir sync --migrate --grant ${targetGrant.name} --approve-raw\` or run \`keyweir run approve ${envArgs.join(" ")} -- ${origCmd}${origArgs.length ? " " + origArgs.join(" ") : ""}\`).`,
-        });
-        continue;
-      }
-
-      for (const p of plaintextHits) {
-        result.migratedSecrets.push({
-          serverName,
-          envKey: p.envKey,
-          handle: p.handle,
-          maskedValue: maskSecret(p.envVal),
-        });
-        if (!options.dryRun && !p.duplicate) {
-          pendingVaultWrites.push({
-            name: p.handle,
-            value: p.envVal,
-            provider: p.provider,
-            note: `Migrated from ${options.clientLabel} (${serverName}.${p.envKey})`,
-          });
-        }
-        stagedFingerprints.set(p.handle, secretFingerprint(p.envVal));
-        envMap[p.envKey] = `${HANDLE_PREFIX}${p.handle}`;
-      }
-      if (!existingApproval) {
-        pendingRawApprovals.push({
-          command: origCmd,
-          args: origArgs,
-          envBindings: rawEnvBindings,
-          serverName,
-        });
-      }
-      result.rawApprovedServers.push({
+      // Non-redirectable (or custom base URL / duplicate-provider handles): leave unchanged.
+      // `--inject-raw` always requires typing the vault passphrase interactively, so Keyweir
+      // does not rewrite non-redirectable servers into non-interactive raw-key launchers.
+      result.skippedServers.push({
         serverName,
-        command: origCmd,
-        args: origArgs,
-        handles: [...new Set(allBindings.map((b) => b.handle))].sort(),
-        approvalId: existingApproval?.id,
-        newlyApproved: !existingApproval,
+        reason:
+          `Left unchanged: ${proxyBlockers.join("; ")}. Keyweir only migrates servers into proxy mode automatically; ` +
+          `servers that need the real key cannot run non-interactively with \`--inject-raw\` (which always requires a typed passphrase). ` +
+          `Keep this server as-is, run it manually with \`keyweir run --grant ${targetGrant.name} ${envArgs.join(" ")} --inject-raw -- ${origCmd}${origArgs.length ? " " + origArgs.join(" ") : ""}\`, ` +
+          `or use a separate OS user / HTTP bridge.`,
       });
-      entry.command = inv.command;
-      entry.args = [
-        ...inv.args,
-        "run",
-        "--grant",
-        targetGrant.name,
-        ...envArgs,
-        "--inject-raw",
-        "--",
-        origCmd,
-        ...origArgs,
-      ];
     }
   }
 
@@ -751,14 +666,9 @@ export function syncClientConfig(options: {
     result.warning = `Dry run: ${foundPlaintextLeaks.length} potential plaintext secret(s) detected. Re-run with \`--migrate\` (or supply a vault) to encrypt backups and migrate keys safely.`;
   }
 
-  // Verify admin passphrase BEFORE creating backups or mutating vault/config when migrating secrets or approving raw runs.
-  if (!options.dryRun && options.vault && (pendingVaultWrites.length > 0 || pendingRawApprovals.length > 0)) {
-    options.vault.assertAdminPassphrase(
-      options.adminPassphrase,
-      pendingRawApprovals.length > 0
-        ? "migrating secrets and approving raw-key execution"
-        : "migrating secrets into the vault"
-    );
+  // Verify admin passphrase BEFORE creating backups or mutating vault/config when migrating secrets.
+  if (!options.dryRun && options.vault && pendingVaultWrites.length > 0) {
+    options.vault.assertAdminPassphrase(options.adminPassphrase, "migrating secrets into the vault");
   }
 
   if (!options.dryRun) {
@@ -789,35 +699,16 @@ export function syncClientConfig(options: {
       }
     }
 
-    // Persist staged secrets & raw-run approvals only AFTER backup creation succeeds and BEFORE rewriting configPath (B-M3).
-    // Roll back any newly written handles/approvals on mid-loop failure so the vault is not left partially mutated (R-3).
-    if (options.vault && (pendingVaultWrites.length > 0 || pendingRawApprovals.length > 0)) {
+    // Persist staged secrets only AFTER backup creation succeeds and BEFORE rewriting configPath (B-M3).
+    // Roll back any newly written handles on mid-loop failure so the vault is not left partially mutated (R-3).
+    if (options.vault && pendingVaultWrites.length > 0) {
       const writtenHandles: string[] = [];
-      const writtenApprovalIds: string[] = [];
       try {
         for (const item of pendingVaultWrites) {
           options.vault.setSecret(item, options.adminPassphrase!);
           writtenHandles.push(item.name);
         }
-        for (const item of pendingRawApprovals) {
-          const created = options.vault.approveRawRun(
-            { command: item.command, args: item.args, envBindings: item.envBindings },
-            options.adminPassphrase!
-          );
-          writtenApprovalIds.push(created.id);
-          const summary = result.rawApprovedServers.find(
-            (r) => r.serverName === item.serverName && r.newlyApproved && !r.approvalId
-          );
-          if (summary) summary.approvalId = created.id;
-        }
       } catch (err) {
-        for (let i = writtenApprovalIds.length - 1; i >= 0; i--) {
-          try {
-            options.vault.revokeRawRunApproval(writtenApprovalIds[i]!);
-          } catch {
-            // Best-effort rollback; preserve original error below.
-          }
-        }
         for (let i = writtenHandles.length - 1; i >= 0; i--) {
           try {
             options.vault.deleteSecret(writtenHandles[i]!, options.adminPassphrase!);

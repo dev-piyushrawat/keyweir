@@ -223,7 +223,7 @@ export function runDoctor(
       status: "warn",
       message: `Found old \`keyweir run\` MCP entries without \`--grant\` in: ${summary}. They fail to start in v0.2.0.`,
       remediation:
-        "Run `keyweir sync --dry-run` to list each entry. Add `--grant <grant> --env VAR=<handle>` before `--` for proxy-redirectable providers, or approve the exact command with `keyweir run approve --env VAR=<handle> -- <cmd> [args...]` and add `--inject-raw` for programs that need the real key.",
+        "Run `keyweir sync --dry-run` to list each entry. Add `--grant <grant> --env VAR=<handle>` before `--` for proxy-redirectable providers. Servers that need the real key cannot run non-interactively with `--inject-raw` (which always requires a typed passphrase); restore their original command or run them manually in an interactive terminal.",
     });
   } else {
     checks.push({

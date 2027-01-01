@@ -28,7 +28,6 @@ const GLOBAL_FLAG_SPEC: CommandFlagSpec = {
 };
 
 const SUBCOMMAND_COMMANDS = new Set(["grant", "bridge", "audit"]);
-const RUN_SUBCOMMANDS = new Set(["approve", "approvals", "revoke-approval"]);
 
 export const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   help: { booleanFlags: ["help"] },
@@ -49,17 +48,11 @@ export const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
     repeatableValueFlags: ["env"],
     booleanFlags: ["inject-raw", "allow-unscrubbable-short-secret", "help"],
   },
-  "run approve": {
-    repeatableValueFlags: ["env"],
-    booleanFlags: ["help"],
-  },
-  "run approvals": { booleanFlags: ["json", "help"] },
-  "run revoke-approval": { booleanFlags: ["help"] },
   proxy: { valueFlags: ["port"], booleanFlags: ["help"] },
   ui: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
   serve: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
   mcp: { valueFlags: ["grant", "bridge", "allowed-executables"], booleanFlags: ["unscoped", "help"] },
-  sync: { valueFlags: ["client", "grant", "bridge"], booleanFlags: ["migrate", "approve-raw", "dry-run", "help"] },
+  sync: { valueFlags: ["client", "grant", "bridge"], booleanFlags: ["migrate", "dry-run", "help"] },
   bridge: { booleanFlags: ["help"] },
   "bridge init": { valueFlags: ["template", "out"], booleanFlags: ["force", "help"] },
   "bridge from-openapi": { valueFlags: ["secret", "base-url", "out"], booleanFlags: ["force", "help"] },
@@ -168,11 +161,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const cmd = head[0]!;
   let sub: string | undefined;
   let restStart = 1;
-  if (
-    head.length > 1 &&
-    !head[1]!.startsWith("-") &&
-    (SUBCOMMAND_COMMANDS.has(cmd) || (cmd === "run" && RUN_SUBCOMMANDS.has(head[1]!)))
-  ) {
+  if (SUBCOMMAND_COMMANDS.has(cmd) && head.length > 1 && !head[1]!.startsWith("-")) {
     sub = head[1]!;
     restStart = 2;
   }
