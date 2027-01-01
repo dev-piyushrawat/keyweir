@@ -359,10 +359,13 @@ export function validateGrantRecord(grant: unknown, keyHint?: string): asserts g
     throw new Error(`Malformed pinnedReservationIds on grant "${g.name}".`);
   }
 
-  for (const flag of ["unlimitedRpm", "unlimitedRequests", "unlimitedBudget"] as const) {
+  for (const flag of ["unlimitedRpm", "unlimitedRequests", "unlimitedBudget", "ephemeral"] as const) {
     if (g[flag] !== undefined && typeof g[flag] !== "boolean") {
       throw new Error(`Malformed ${flag} flag on grant "${g.name}".`);
     }
+  }
+  if (g.parentGrantId !== undefined && (typeof g.parentGrantId !== "string" || !g.parentGrantId)) {
+    throw new Error(`Malformed parentGrantId on grant "${g.name}".`);
   }
 
   assertNonNegativeFiniteNumber(g.maxRequestsPerMinute, `grant "${g.name}" maxRequestsPerMinute`, {
@@ -893,9 +896,120 @@ export class KeyweirVault {
     });
   }
 
-  listGrants(): AgentGrant[] {
+  /**
+   * Verifies a user-supplied passphrase directly against the vault's on-disk encrypted
+   * envelope via scrypt + AES-GCM authentication tag. Never consults KEYWEIR_MASTER_KEY
+   * or `.device.key`.
+   */
+  verifyPassphrase(candidate: string | undefined): boolean {
+    if (!candidate || typeof candidate !== "string") return false;
+    try {
+      if (this.initializedOnDisk && fs.existsSync(this.vaultPath)) {
+        const envelope = JSON.parse(fs.readFileSync(this.vaultPath, "utf8")) as EncryptedVaultEnvelope;
+        decryptVault(envelope, candidate);
+        return true;
+      }
+      return timingSafeEqualStr(candidate, this.passphrase);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Requires an explicit valid vault passphrase for privileged operations.
+   * Never falls back to KEYWEIR_MASTER_KEY or trusted-device unlock.
+   */
+  assertAdminPassphrase(candidate: string | undefined, actionLabel: string): void {
+    if (!candidate || typeof candidate !== "string") {
+      throw new Error(
+        `Vault passphrase is required for ${actionLabel}. Provide it interactively (KEYWEIR_MASTER_KEY and --trust-device are ignored).`
+      );
+    }
+    if (!this.verifyPassphrase(candidate)) {
+      throw new Error(`Invalid vault passphrase for ${actionLabel}.`);
+    }
+  }
+
+  /**
+   * Mints a short-lived ephemeral child grant token strictly scoped to an existing
+   * active parent grant (used by `keyweir run` proxy mode). Never widens permissions,
+   * never extends parent expiry, and shares the parent's quota accounting.
+   */
+  createEphemeralRunGrant(
+    parentIdOrName: string,
+    ttlSeconds = 3600
+  ): { grant: AgentGrant; rawToken: string } {
+    const ttl = assertNonNegativeFiniteNumber(ttlSeconds, "ttlSeconds", {
+      max: MAX_SAFE_TTL_SECONDS,
+    });
+    if (ttl <= 0) {
+      throw new Error("Invalid ephemeral ttlSeconds: must be > 0.");
+    }
+    return this.mutateLocked(() => {
+      const direct = Object.hasOwn(this.data.grants, parentIdOrName)
+        ? this.data.grants[parentIdOrName]
+        : undefined;
+      const parent =
+        direct ??
+        Object.values(this.data.grants).find(
+          (g) => g.name.toLowerCase() === parentIdOrName.toLowerCase()
+        );
+      if (!parent) {
+        throw new Error(`Grant "${parentIdOrName}" not found.`);
+      }
+      validateGrantRecord(parent, parent.id);
+      if (parent.ephemeral || parent.parentGrantId) {
+        throw new Error("Cannot mint an ephemeral run grant from another ephemeral grant.");
+      }
+      if (parent.revoked) {
+        throw new Error(`Grant "${parent.name}" is revoked.`);
+      }
+      const now = Date.now();
+      let expiresAtMs = now + ttl * 1000;
+      if (parent.expiresAt) {
+        const parentExpMs = new Date(parent.expiresAt).getTime();
+        if (parentExpMs <= now) {
+          throw new Error(`Grant "${parent.name}" has expired.`);
+        }
+        expiresAtMs = Math.min(expiresAtMs, parentExpMs);
+      }
+      const rawToken = generateToken(GRANT_TOKEN_PREFIX, 24);
+      const id = `gr_run_${crypto.randomBytes(8).toString("hex")}`;
+      const childGrant: AgentGrant = {
+        id,
+        name: `${parent.name}#run-${crypto.randomBytes(4).toString("hex")}`,
+        tokenHash: sha256Hex(rawToken),
+        tokenHint: `${rawToken.slice(0, 12)}…${rawToken.slice(-4)}`,
+        allowedSecrets: [...parent.allowedSecrets],
+        allowedHosts: [...parent.allowedHosts],
+        allowedMethods: [...parent.allowedMethods],
+        maxRequestsPerMinute: parent.maxRequestsPerMinute,
+        unlimitedRpm: Boolean(parent.unlimitedRpm),
+        maxRequestsTotal: parent.maxRequestsTotal,
+        unlimitedRequests: Boolean(parent.unlimitedRequests),
+        maxBudgetUsd: parent.maxBudgetUsd,
+        unlimitedBudget: Boolean(parent.unlimitedBudget),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        revoked: false,
+        requestsUsed: 0,
+        spendUsd: 0,
+        allowedBridgeTools: parent.allowedBridgeTools ? [...parent.allowedBridgeTools] : undefined,
+        ephemeral: true,
+        parentGrantId: parent.id,
+        createdAt: new Date(now).toISOString(),
+        lastUsedAt: null,
+      };
+      validateGrantRecord(childGrant, id);
+      this.data.grants[id] = childGrant;
+      return { grant: { ...childGrant }, rawToken };
+    });
+  }
+
+  listGrants(options?: { includeEphemeral?: boolean }): AgentGrant[] {
     this.reloadIfChanged();
+    const includeEphemeral = Boolean(options?.includeEphemeral);
     return Object.values(this.data.grants)
+      .filter((g) => includeEphemeral || !g.ephemeral)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((g) => ({ ...g }));
   }

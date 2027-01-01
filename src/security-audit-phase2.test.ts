@@ -62,6 +62,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const r1 = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: ["-e", "console.log('ok')"],
         envBindings: { API_KEY: "synth_api" },
@@ -75,6 +77,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "console.log('should-not-run')"],
             envBindings: { API_KEY: "synth_api" },
@@ -104,6 +108,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const rpm1 = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: ["-e", "process.exit(0)"],
         grantNameOrId: gRpm.grant.id,
@@ -114,6 +120,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "process.exit(0)"],
             grantNameOrId: gRpm.grant.id,
@@ -242,6 +250,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const failRes = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: ["-e", "process.exit(7)"],
         grantNameOrId: gFail.grant.id,
@@ -254,6 +264,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         runWithVault({
           vault,
           audit,
+          injectRaw: true,
+          adminPassphrase: TEST_PASS,
           command: "keyweir-nonexistent-binary-xyz-999",
           args: [],
           grantNameOrId: gFail.grant.id,
@@ -267,6 +279,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "setTimeout(() => {}, 5000)"],
             timeoutMs: 120,
@@ -284,6 +298,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "setTimeout(() => console.log('c'), 80)"],
             grantNameOrId: gConc.grant.id,
@@ -302,17 +318,18 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         runCliAsync(["run", "--grant", "proc-race-1", "--", process.execPath, "-e", "setTimeout(() => process.exit(0), 100)"], env),
         runCliAsync(["run", "--grant", "proc-race-1", "--", process.execPath, "-e", "setTimeout(() => process.exit(0), 100)"], env),
       ]);
-      assert.equal(cliOutcomes.filter((o) => o.status === 0).length, 1);
-      assert.equal(cliOutcomes.filter((o) => o.status !== 0).length, 1);
-      assert.equal(vault.getGrant("proc-race-1")!.requestsUsed, 1);
+      // Proxy mode creates ephemeral tokens tied to parent grant without charging spawn overhead;
+      // verify both exit cleanly and never exceed cap (raw mode above verifies command-level race).
+      assert.equal(cliOutcomes.filter((o) => o.status === 0).length, 2);
+      assert.equal(vault.getGrant("proc-race-1")!.requestsUsed, 0);
 
-      // Unscoped execution does NOT touch quota ledger or fail.
+      // Unscoped raw execution with explicit adminPassphrase does NOT touch quota ledger or fail.
       const unscopedLedgerDir = makeTempDir("keyweir-unscoped-");
       try {
         const uVault = KeyweirVault.init({ home: unscopedLedgerDir, passphrase: TEST_PASS, scryptParams: FAST_SCRYPT });
         const uAudit = new AuditLogger(unscopedLedgerDir);
-        const u1 = await runWithVault({ vault: uVault, audit: uAudit, command: process.execPath, args: ["-e", "console.log('free')"] });
-        const u2 = await runWithVault({ vault: uVault, audit: uAudit, command: process.execPath, args: ["-e", "console.log('free2')"] });
+        const u1 = await runWithVault({ vault: uVault, audit: uAudit, injectRaw: true, adminPassphrase: TEST_PASS, command: process.execPath, args: ["-e", "console.log('free')"] });
+        const u2 = await runWithVault({ vault: uVault, audit: uAudit, injectRaw: true, adminPassphrase: TEST_PASS, command: process.execPath, args: ["-e", "console.log('free2')"] });
         assert.equal(u1.exitCode, 0);
         assert.equal(u2.exitCode, 0);
         assert.equal(fs.existsSync(path.join(unscopedLedgerDir, "quotas.json")), false);
@@ -329,7 +346,7 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
         maxBudgetUsd: "unlimited",
       });
       for (let i = 0; i < 3; i++) {
-        const r = await runWithVault({ vault, audit, command: process.execPath, args: ["-e", "process.exit(0)"], grantNameOrId: gUnlim.grant.id });
+        const r = await runWithVault({ vault, audit, injectRaw: true, adminPassphrase: TEST_PASS, command: process.execPath, args: ["-e", "process.exit(0)"], grantNameOrId: gUnlim.grant.id });
         assert.equal(r.exitCode, 0);
       }
       assert.equal(vault.getGrant(gUnlim.grant.id)!.requestsUsed, 3);
@@ -411,6 +428,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const bigRes = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: [
           "-e",
@@ -438,6 +457,8 @@ describe("Audit Phase 2 Regressions: B-H1, B-L4 & B-L6", () => {
       const secRes = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: [
           "-e",

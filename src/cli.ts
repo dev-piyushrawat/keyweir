@@ -73,7 +73,11 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   },
   "grant list": { booleanFlags: ["json", "help"] },
   "grant revoke": { booleanFlags: ["help"] },
-  run: { valueFlags: ["grant"], repeatableValueFlags: ["env"], booleanFlags: ["help"] },
+  run: {
+    valueFlags: ["grant"],
+    repeatableValueFlags: ["env"],
+    booleanFlags: ["inject-raw", "allow-unscrubbable-short-secret", "help"],
+  },
   proxy: { valueFlags: ["port"], booleanFlags: ["help"] },
   ui: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
   serve: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
@@ -223,6 +227,23 @@ function promptLine(question: string, hidden = false): Promise<string> {
   });
 }
 
+async function promptAdminPassphrase(actionLabel: string): Promise<string> {
+  const home = getKeyweirHome();
+  if (!vaultExists(home)) {
+    throw new Error("No Keyweir vault found. Run `keyweir init` first.");
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      `Interactive terminal (TTY) required to type the vault passphrase for ${actionLabel}. KEYWEIR_MASTER_KEY and --trust-device are ignored.`
+    );
+  }
+  const pass = await promptLine(`Keyweir master passphrase (required for ${actionLabel}): `, true);
+  if (!pass) {
+    throw new Error(`Vault passphrase is required for ${actionLabel}.`);
+  }
+  return pass;
+}
+
 async function openVaultInteractive(): Promise<KeyweirVault> {
   const home = getKeyweirHome();
   if (!vaultExists(home)) {
@@ -263,8 +284,8 @@ USAGE
   keyweir grant list                               List scoped agent grants
   keyweir grant revoke <id-or-name>                Revoke a grant instantly
 
-  keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]
-                                                   Run any tool with scrubbed in-memory keys
+  keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]
+                                                   Run tool with ephemeral proxy token (no raw keys by default)
   keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start zero-leak loopback HTTP proxy
   keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
   keyweir mcp --grant <name> [--bridge file] [--allowed-executables a,b]
@@ -662,10 +683,29 @@ async function main(): Promise<void> {
 
     case "run": {
       if (passthrough.length === 0) {
-        throw new Error("Usage: keyweir run [--grant <name>] [--env VAR=handle] -- <cmd> [args...]");
+        throw new Error("Usage: keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]");
       }
+      const grantName = typeof flags.grant === "string" ? flags.grant.trim() : "";
+      if (!grantName) {
+        throw new Error(
+          "`--grant <name>` is required for `keyweir run`. Create a scoped grant with `keyweir grant create` first."
+        );
+      }
+      const injectRaw = Boolean(flags["inject-raw"]);
+      const allowShort = Boolean(flags["allow-unscrubbable-short-secret"]);
       const envBindings = parseEnvBindings(multiFlags.env);
-      const vault = await openVaultInteractive();
+      let vault: KeyweirVault;
+      let adminPassphrase: string | undefined;
+      if (injectRaw) {
+        adminPassphrase = await promptAdminPassphrase("raw secret injection (--inject-raw)");
+        vault = KeyweirVault.open({ home: getKeyweirHome(), passphrase: adminPassphrase });
+        activeSecretsProvider = () => vault.getAllSecretsInternal();
+        console.error(
+          "[keyweir] WARNING: --inject-raw places real plaintext API key(s) into the child process environment. Output scrubbing only catches accidental leaks, not deliberate exfiltration."
+        );
+      } else {
+        vault = await openVaultInteractive();
+      }
       audit.setSecretProvider(() => vault.getAllSecretsInternal());
       const res = await runWithVault({
         vault,
@@ -673,7 +713,10 @@ async function main(): Promise<void> {
         command: passthrough[0]!,
         args: passthrough.slice(1),
         envBindings,
-        grantNameOrId: typeof flags.grant === "string" ? flags.grant : undefined,
+        grantNameOrId: grantName,
+        injectRaw,
+        adminPassphrase,
+        allowUnscrubbableShortSecret: allowShort,
         stdout: process.stdout,
         stderr: process.stderr,
       });

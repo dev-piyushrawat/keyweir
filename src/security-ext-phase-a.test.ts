@@ -123,6 +123,8 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "process.exit(0)"],
             envBindings: { API_KEY: sk },
@@ -137,7 +139,7 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
       const env = { ...process.env, KEYWEIR_HOME: dir, KEYWEIR_MASTER_KEY: TEST_PASS };
       const rRun = spawnSync(
         process.execPath,
-        [CLI_JS, "run", "--env", `API_KEY=${sk}`, "--", process.execPath, "-e", "0"],
+        [CLI_JS, "run", "--grant", "ext7-dummy", "--env", `API_KEY=${sk}`, "--", process.execPath, "-e", "0"],
         { env, encoding: "utf8", windowsHide: true }
       );
       assert.notEqual(rRun.status, 0);
@@ -199,6 +201,8 @@ describe("v0.2.0 Phase A Regressions: EXT-6, EXT-7 & EXT-1d", () => {
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", parentCode],
             timeoutMs: 600,

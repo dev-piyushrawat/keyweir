@@ -386,11 +386,14 @@ export class KeyweirProxyServer {
     }
 
     const secret = this.opts.vault.getSecret(secretName);
+    const parentGrant =
+      grant?.parentGrantId ? (this.opts.vault.getGrant(grant.parentGrantId) ?? null) : null;
     let decision;
     try {
       decision = evaluateGrantPolicy({
         settings: this.opts.vault.getSettings(),
         grant,
+        parentGrant,
         secret,
         secretName,
         targetHost: targetUrl.hostname.toLowerCase(),

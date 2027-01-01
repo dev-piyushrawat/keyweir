@@ -158,6 +158,8 @@ describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
       const res = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: "test-master-pass-123",
         command: process.execPath,
         args: ["-e", "console.log('LEAK=' + process.env.MESHY_API_KEY); console.error('ERR=' + process.env.MESHY_API_KEY);"],
         envBindings: { MESHY_API_KEY: "meshy" },

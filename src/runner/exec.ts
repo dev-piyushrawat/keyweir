@@ -9,6 +9,8 @@ import {
   RateLimiter,
   type QuotaReservationHandle,
 } from "../proxy/policy.js";
+import { KeyweirProxyServer } from "../proxy/server.js";
+import { PROVIDERS } from "../vault/providers.js";
 import { StreamingScrubber, matchesKnownSecretPattern } from "../security/scrub.js";
 import type { SecretEntry } from "../types.js";
 
@@ -65,9 +67,28 @@ export type ExecWithVaultOptions = {
   envBindings?: Record<string, string>; // VAR_NAME -> secret handle name
   grantNameOrId?: string;
   /**
+   * Explicitly opt in to injecting real plaintext secrets into the child process env.
+   * Disabled by default (default mode passes only an ephemeral `kw_ag_...` token +
+   * local loopback proxy URL and revokes the token when the child exits).
+   * Requires `adminPassphrase` verified directly against the vault envelope.
+   */
+  injectRaw?: boolean;
+  /**
+   * Explicit vault passphrase required when `injectRaw` is true.
+   * Never falls back to `KEYWEIR_MASTER_KEY` or `.device.key`.
+   */
+  adminPassphrase?: string;
+  /**
+   * Explicitly allow injecting secrets shorter than 6 characters in `injectRaw` mode
+   * (short values cannot be reliably scrubbed from child output).
+   */
+  allowUnscrubbableShortSecret?: boolean;
+  /** Lifetime ceiling in seconds for the ephemeral run grant token (default 3600s). */
+  ephemeralTtlSeconds?: number;
+  /**
    * Optional pre-acquired `QuotaLedger` reservation owned by the caller (e.g. `BridgeRunner`).
-   * When omitted and `grantNameOrId` is set, `runWithVault()` acquires, durably marks
-   * dispatched, and settles a cross-process reservation itself (B-H1).
+   * When omitted in `injectRaw` mode with `grantNameOrId`, `runWithVault()` acquires,
+   * durably marks dispatched, and settles a cross-process reservation itself (B-H1).
    */
   quotaReservation?: QuotaReservationHandle;
   /**
@@ -81,6 +102,24 @@ export type ExecWithVaultOptions = {
   stdout?: NodeJS.WritableStream;
   stderr?: NodeJS.WritableStream;
 };
+
+const PROVIDER_BASE_URL_ENV: Record<string, { envVar: string; suffix: string }> = {
+  openai: { envVar: "OPENAI_BASE_URL", suffix: "/v1" },
+  anthropic: { envVar: "ANTHROPIC_BASE_URL", suffix: "" },
+  gemini: { envVar: "GEMINI_BASE_URL", suffix: "" },
+  openrouter: { envVar: "OPENROUTER_BASE_URL", suffix: "/api/v1" },
+  groq: { envVar: "GROQ_BASE_URL", suffix: "/openai/v1" },
+  xai: { envVar: "XAI_BASE_URL", suffix: "/v1" },
+  deepseek: { envVar: "DEEPSEEK_BASE_URL", suffix: "/v1" },
+  mistral: { envVar: "MISTRAL_BASE_URL", suffix: "/v1" },
+};
+
+function proxyUrlForHandle(proxyUrl: string, handle: string, provider: string): string {
+  const entry = Object.hasOwn(PROVIDER_BASE_URL_ENV, provider)
+    ? PROVIDER_BASE_URL_ENV[provider]
+    : undefined;
+  return `${proxyUrl}/v1/proxy/${encodeURIComponent(handle)}${entry?.suffix ?? ""}`;
+}
 
 export type ExecWithVaultResult = {
   exitCode: number;
@@ -226,8 +265,14 @@ export function buildSanitizedChildEnv(
 }
 
 /**
- * Spawns a subprocess with vault secrets injected strictly into child RAM (`shell: false`),
- * resolving `kwref://<handle>` env values and live-scrubbing stdout and stderr.
+ * Spawns a subprocess via `shell: false`.
+ * - Default mode (proxy token): requires `grantNameOrId`, mints a short-lived ephemeral
+ *   `kw_ag_...` grant token tied to that parent grant, starts a loopback proxy for the
+ *   duration of the child process, passes only the ephemeral token + proxy URL (never
+ *   real secrets), and revokes the token + stops the proxy on exit.
+ * - Explicit raw mode (`injectRaw: true`): requires `adminPassphrase` verified directly
+ *   against the vault envelope (never `KEYWEIR_MASTER_KEY` or `.device.key`), injects
+ *   bound secrets strictly into child RAM, and scrubs stdout/stderr for accidental leaks.
  */
 export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWithVaultResult> {
   const startMs = Date.now();
@@ -241,6 +286,12 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     throw new Error("Invalid maxOutputBytes: must be a non-negative finite integer.");
   }
 
+  const bindingEntries = Object.entries(opts.envBindings ?? {});
+  const isZeroSecretBridgeCall =
+    !opts.injectRaw &&
+    Boolean(opts.quotaReservation) &&
+    bindingEntries.length === 0;
+
   opts.vault.reloadIfChanged();
   const settings = opts.vault.getSettings();
   if (settings.killSwitch) {
@@ -253,9 +304,18 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     throw new Error(reason);
   }
 
+  if (opts.injectRaw) {
+    opts.vault.assertAdminPassphrase(opts.adminPassphrase, "raw secret injection");
+  } else if (!isZeroSecretBridgeCall && !opts.grantNameOrId?.trim()) {
+    throw new Error(
+      "A grant is required for `runWithVault()` / `keyweir run` (`--grant <name>`). Create a scoped grant with `keyweir grant create` first."
+    );
+  }
+
   let allowedSet: Set<string> | null = null;
   let grantId: string | undefined;
   let grantName: string | undefined;
+  let parentGrantRecord: ReturnType<KeyweirVault["getGrant"]> | undefined;
   if (opts.grantNameOrId) {
     const grant = opts.vault.getGrant(opts.grantNameOrId);
     if (!grant) throw new Error(`Grant "${opts.grantNameOrId}" not found.`);
@@ -263,60 +323,36 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     if (grant.expiresAt && new Date(grant.expiresAt).getTime() <= Date.now()) {
       throw new Error(`Grant "${grant.name}" has expired.`);
     }
+    if (!opts.injectRaw && !isZeroSecretBridgeCall) {
+      if (grant.ephemeral || grant.parentGrantId) {
+        throw new Error("Cannot run a child process using an ephemeral run grant token.");
+      }
+      if (!grant.unlimitedRequests && grant.requestsUsed >= grant.maxRequestsTotal) {
+        throw new Error(`Grant "${grant.name}" reached its total request cap (${grant.maxRequestsTotal}).`);
+      }
+      if (!grant.unlimitedBudget && grant.maxBudgetUsd === 0) {
+        throw new Error(`Grant "${grant.name}" has a zero spend cap ($0.0000).`);
+      }
+      if (!grant.unlimitedBudget && grant.spendUsd >= grant.maxBudgetUsd) {
+        throw new Error(`Grant "${grant.name}" reached its spend cap ($${grant.maxBudgetUsd.toFixed(4)}).`);
+      }
+    }
     allowedSet = new Set(grant.allowedSecrets);
     grantId = grant.id;
     grantName = grant.name;
+    parentGrantRecord = grant;
   }
 
   // Never inherit KEYWEIR_MASTER_KEY, KEYWEIR_HOME, or arbitrary parent secrets (C-1).
   const childEnv: NodeJS.ProcessEnv = buildSanitizedChildEnv(process.env, opts.extraEnv);
   const injectedHandles: string[] = [];
+  let ephemeralGrantId: string | null = null;
+  let ephemeralToken: string | null = null;
+  let localProxy: KeyweirProxyServer | null = null;
 
-  // Resolve any `kwref://<handle>` references found in parent env (only for the
-  // referenced key itself — never copy unrelated parent env vars!) or extraEnv.
-  const refSources: Array<[string, string | undefined]> = [
-    ...Object.entries(process.env).filter(
-      ([k, v]) =>
-        !FORBIDDEN_PARENT_ENV_KEYS.has(k.toUpperCase()) &&
-        typeof v === "string" &&
-        v.startsWith(HANDLE_PREFIX)
-    ),
-    ...Object.entries(childEnv).filter(
-      ([, v]) => typeof v === "string" && v.startsWith(HANDLE_PREFIX)
-    ),
-  ];
-
-  for (const [envKey, envVal] of refSources) {
-    if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
-      const rawHandle = envVal.slice(HANDLE_PREFIX.length).trim();
-      if (matchesKnownSecretPattern(rawHandle)) {
-        throw new Error(
-          `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted).`
-        );
-      }
-      const handle = rawHandle.toLowerCase();
-      if (allowedSet && !allowedSet.has(handle)) {
-        opts.audit.log({
-          kind: "exec_blocked",
-          grantId,
-          grantName,
-          secretName: handle,
-          detail: opts.command,
-          blockedReason: `Grant "${grantName}" cannot access "${handle}".`,
-        });
-        throw new Error(`Grant "${grantName}" is not authorized to use "${handle}".`);
-      }
-      const secret = opts.vault.getSecret(handle);
-      if (!secret) {
-        throw new Error(`Referenced secret handle "${handle}" (from ${envKey}) not found.`);
-      }
-      childEnv[envKey] = secret.value;
-      injectedHandles.push(handle);
-    }
-  }
-
-  // Apply explicit `--env VAR=handle` bindings.
-  for (const [envKey, handleRaw] of Object.entries(opts.envBindings ?? {})) {
+  // Validate explicit `--env VAR=handle` bindings first (fail closed before minting tokens or starting proxy).
+  const validatedBindings: Array<{ envKey: string; handle: string; secret: SecretEntry }> = [];
+  for (const [envKey, handleRaw] of bindingEntries) {
     if (FORBIDDEN_PARENT_ENV_KEYS.has(envKey.toUpperCase())) {
       throw new Error(`Refusing to bind secret into reserved Keyweir variable "${envKey}".`);
     }
@@ -342,18 +378,83 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     if (!secret) {
       throw new Error(`Secret handle "${handle}" not found in vault.`);
     }
-    childEnv[envKey] = secret.value;
-    injectedHandles.push(handle);
+    if (opts.injectRaw && secret.value.length < 6 && !opts.allowUnscrubbableShortSecret) {
+      throw new Error(
+        `Refusing to inject secret "${handle}" (< 6 chars cannot be reliably scrubbed). Pass --allow-unscrubbable-short-secret to override.`
+      );
+    }
+    validatedBindings.push({ envKey, handle, secret });
+  }
+
+  if (opts.injectRaw) {
+    // Only in explicit `--inject-raw` mode: resolve `kwref://` references and inject plaintext into child RAM.
+    const refSources: Array<[string, string | undefined]> = [
+      ...Object.entries(process.env).filter(
+        ([k, v]) =>
+          !FORBIDDEN_PARENT_ENV_KEYS.has(k.toUpperCase()) &&
+          typeof v === "string" &&
+          v.startsWith(HANDLE_PREFIX)
+      ),
+      ...Object.entries(childEnv).filter(
+        ([, v]) => typeof v === "string" && v.startsWith(HANDLE_PREFIX)
+      ),
+    ];
+
+    for (const [envKey, envVal] of refSources) {
+      if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
+        const rawHandle = envVal.slice(HANDLE_PREFIX.length).trim();
+        if (matchesKnownSecretPattern(rawHandle)) {
+          throw new Error(
+            `Refusing to resolve a secret-shaped value as a handle name for ${envKey} (value redacted).`
+          );
+        }
+        const handle = rawHandle.toLowerCase();
+        if (allowedSet && !allowedSet.has(handle)) {
+          opts.audit.log({
+            kind: "exec_blocked",
+            grantId,
+            grantName,
+            secretName: handle,
+            detail: opts.command,
+            blockedReason: `Grant "${grantName}" cannot access "${handle}".`,
+          });
+          throw new Error(`Grant "${grantName}" is not authorized to use "${handle}".`);
+        }
+        const secret = opts.vault.getSecret(handle);
+        if (!secret) {
+          throw new Error(`Referenced secret handle "${handle}" (from ${envKey}) not found.`);
+        }
+        if (secret.value.length < 6 && !opts.allowUnscrubbableShortSecret) {
+          throw new Error(
+            `Refusing to inject secret "${handle}" (< 6 chars cannot be reliably scrubbed). Pass --allow-unscrubbable-short-secret to override.`
+          );
+        }
+        childEnv[envKey] = secret.value;
+        injectedHandles.push(handle);
+      }
+    }
+
+    for (const { envKey, handle, secret } of validatedBindings) {
+      childEnv[envKey] = secret.value;
+      injectedHandles.push(handle);
+    }
+  } else if (!isZeroSecretBridgeCall && parentGrantRecord) {
+    // Never pass inherited `kwref://` references as plaintext in proxy mode.
+    for (const [envKey, envVal] of Object.entries(childEnv)) {
+      if (typeof envVal === "string" && envVal.startsWith(HANDLE_PREFIX)) {
+        delete childEnv[envKey];
+      }
+    }
   }
 
   // Enforce persistent cross-process request/RPM/budget/expiry/kill-switch quotas for
-  // direct grant-bound `runWithVault()` / `keyweir run --grant` calls (B-H1), reusing
-  // `QuotaLedger` + `RateLimiter` semantics from `BridgeRunner` (FA-M1, FA-M5).
-  // Skip acquiring a second lease when caller (e.g. `BridgeRunner`) passes its active handle.
+  // direct grant-bound raw `runWithVault()` calls (B-H1). In proxy-token mode, every
+  // HTTP request made by the child consumes quota atomically through the local proxy
+  // against `parentGrantId` so single-request grants are not prematurely exhausted.
   let cmdQuota: QuotaReservationHandle | null = null;
   let cmdCommitted = false;
   let cmdCommitAttempted = false;
-  if (grantId && !opts.quotaReservation) {
+  if (opts.injectRaw && grantId && !opts.quotaReservation) {
     const persistentLimiter = new RateLimiter(path.join(opts.vault.home, "ratelimit.json"));
     const quotaLedger = new QuotaLedger(path.join(opts.vault.home, "quotas.json"));
     const firstBound = [...new Set(injectedHandles)][0];
@@ -388,27 +489,91 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     cmdQuota = acquired.reservation;
   }
 
-  // Also include KEYWEIR_MASTER_KEY in the scrubber if present in parent memory as defense-in-depth.
-  const allSecrets: SecretEntry[] = [...opts.vault.getAllSecretsInternal()];
-  const parentMasterKey = process.env.KEYWEIR_MASTER_KEY?.trim();
-  if (parentMasterKey && parentMasterKey.length >= 6) {
-    allSecrets.push({
-      name: "master_key",
-      value: parentMasterKey,
-      provider: "keyweir",
-      allowedHosts: [],
-      inject: { kind: "bearer" },
-      createdAt: "",
-      updatedAt: "",
-    });
-  }
-  const stdoutScrubber = new StreamingScrubber(allSecrets);
-  const stderrScrubber = new StreamingScrubber(allSecrets);
-  const stdoutCapture = createBoundedCapture("stdout", maxOutputBytes);
-  const stderrCapture = createBoundedCapture("stderr", maxOutputBytes);
-
   let exitCode: number;
+  let redactionCount = 0;
+  let outCap = { text: "", truncated: false };
+  let errCap = { text: "", truncated: false };
+  let activeChild: ChildProcess | null = null;
+  let signalReceived = false;
+  const onSignal = () => {
+    if (signalReceived) return;
+    signalReceived = true;
+    if (activeChild) {
+      killProcessTree(activeChild, () => {
+        // finally block revokes ephemeral token and stops local proxy
+      });
+    }
+  };
+
   try {
+    // In default proxy-token mode, mint ephemeral token + launch loopback proxy BEFORE spawning child.
+    if (!opts.injectRaw && !isZeroSecretBridgeCall && parentGrantRecord) {
+      const minted = opts.vault.createEphemeralRunGrant(
+        parentGrantRecord.id,
+        opts.ephemeralTtlSeconds ?? 3600
+      );
+      ephemeralGrantId = minted.grant.id;
+      ephemeralToken = minted.rawToken;
+      localProxy = new KeyweirProxyServer({
+        vault: opts.vault,
+        audit: opts.audit,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      const started = await localProxy.start();
+      const proxyUrl = started.url;
+
+      childEnv.KEYWEIR_PROXY_URL = proxyUrl;
+      childEnv.KEYWEIR_GRANT_TOKEN = ephemeralToken;
+
+      for (const handle of parentGrantRecord.allowedSecrets) {
+        const sec = opts.vault.getSecret(handle);
+        if (!sec) continue;
+        const baseCfg = Object.hasOwn(PROVIDER_BASE_URL_ENV, sec.provider)
+          ? PROVIDER_BASE_URL_ENV[sec.provider]
+          : undefined;
+        if (baseCfg && childEnv[baseCfg.envVar] === undefined) {
+          childEnv[baseCfg.envVar] = proxyUrlForHandle(proxyUrl, handle, sec.provider);
+        }
+        const spec = Object.hasOwn(PROVIDERS, sec.provider) ? PROVIDERS[sec.provider] : undefined;
+        const defaultEnvVar = spec?.envVars[0];
+        if (defaultEnvVar && childEnv[defaultEnvVar] === undefined && validatedBindings.length === 0) {
+          childEnv[defaultEnvVar] = ephemeralToken;
+          injectedHandles.push(handle);
+        }
+      }
+
+      for (const { envKey, handle, secret } of validatedBindings) {
+        childEnv[envKey] = ephemeralToken;
+        const baseCfg = Object.hasOwn(PROVIDER_BASE_URL_ENV, secret.provider)
+          ? PROVIDER_BASE_URL_ENV[secret.provider]
+          : undefined;
+        if (baseCfg) {
+          childEnv[baseCfg.envVar] = proxyUrlForHandle(proxyUrl, handle, secret.provider);
+        }
+        injectedHandles.push(handle);
+      }
+    }
+
+    // Also include KEYWEIR_MASTER_KEY and ephemeralToken in the scrubber as defense-in-depth.
+    const allSecrets: SecretEntry[] = [...opts.vault.getAllSecretsInternal()];
+    const parentMasterKey = process.env.KEYWEIR_MASTER_KEY?.trim();
+    if (parentMasterKey && parentMasterKey.length >= 6) {
+      allSecrets.push({
+        name: "master_key",
+        value: parentMasterKey,
+        provider: "keyweir",
+        allowedHosts: [],
+        inject: { kind: "bearer" },
+        createdAt: "",
+        updatedAt: "",
+      });
+    }
+    const stdoutScrubber = new StreamingScrubber(allSecrets);
+    const stderrScrubber = new StreamingScrubber(allSecrets);
+    const stdoutCapture = createBoundedCapture("stdout", maxOutputBytes);
+    const stderrCapture = createBoundedCapture("stderr", maxOutputBytes);
+
     // Persist durable `"dispatched"` state BEFORE spawning subprocess (FA-M1, B-H1).
     if (cmdQuota) {
       try {
@@ -424,6 +589,11 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
       }
     }
 
+    if (ephemeralGrantId) {
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+    }
+
     exitCode = await new Promise<number>((resolve, reject) => {
       const child = spawn(opts.command, opts.args, {
         cwd: opts.cwd ?? process.cwd(),
@@ -433,6 +603,7 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
+      activeChild = child;
 
       let finished = false;
       let timedOut = false;
@@ -499,12 +670,32 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
       });
     });
 
+    outCap = stdoutCapture.finalize();
+    errCap = stderrCapture.finalize();
+    redactionCount = stdoutScrubber.getTotalRedactions() + stderrScrubber.getTotalRedactions();
+
     if (cmdQuota) {
       cmdCommitAttempted = true;
       cmdQuota.commit(1, 0);
       cmdCommitted = true;
     }
   } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (ephemeralGrantId) {
+      try {
+        opts.vault.revokeGrant(ephemeralGrantId);
+      } catch {
+        // Best-effort revocation; short TTL also bounds lifetime.
+      }
+    }
+    if (localProxy) {
+      try {
+        await localProxy.stop();
+      } catch {
+        // ignore stop error during teardown
+      }
+    }
     if (cmdQuota) {
       if (!cmdCommitted && !cmdCommitAttempted) {
         cmdCommitAttempted = true;
@@ -520,9 +711,6 @@ export async function runWithVault(opts: ExecWithVaultOptions): Promise<ExecWith
     }
   }
 
-  const outCap = stdoutCapture.finalize();
-  const errCap = stderrCapture.finalize();
-  const redactionCount = stdoutScrubber.getTotalRedactions() + stderrScrubber.getTotalRedactions();
   const durationMs = Date.now() - startMs;
 
   opts.audit.log({

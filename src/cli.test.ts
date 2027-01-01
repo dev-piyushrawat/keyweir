@@ -57,6 +57,8 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
           runWithVault({
             vault,
             audit,
+            injectRaw: true,
+            adminPassphrase: TEST_PASS,
             command: process.execPath,
             args: ["-e", "process.exit(0)"],
             grantNameOrId: roGrant.grant.id,
@@ -75,6 +77,8 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
       const res = await runWithVault({
         vault,
         audit,
+        injectRaw: true,
+        adminPassphrase: TEST_PASS,
         command: process.execPath,
         args: ["-e", "process.exit(0)"],
         grantNameOrId: postGrant.grant.id,
@@ -185,7 +189,7 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
         assert.match(res.stderr, /requires a value|must not be empty|between 1 and 65535/i, res.stderr);
       }
 
-      // Repeatable --env and comma-separated --env both inject and scrub correctly.
+      // Repeatable --env and comma-separated --env bind ephemeral proxy tokens (never raw keys) in default mode.
       const repEnv = runCli(
         [
           "run",
@@ -198,23 +202,24 @@ describe("Audit Phase 3: allowedMethods Contract & CLI Hardening (B-M1, B-L1, B-
           "--",
           process.execPath,
           "-e",
-          "console.log(JSON.stringify({ a: process.env.VAR_A, b: process.env.VAR_B }))",
+          "console.log(JSON.stringify({ aPrefix: (process.env.VAR_A||'').slice(0,6), bPrefix: (process.env.VAR_B||'').slice(0,6), hasProxy: !!process.env.KEYWEIR_PROXY_URL }))",
         ],
         env
       );
       assert.equal(repEnv.status, 0, repEnv.stderr);
       assert.equal(repEnv.stdout.includes(secA), false);
       assert.equal(repEnv.stdout.includes(secB), false);
-      assert.match(repEnv.stdout, /\[REDACTED:keyweir:sec_a\]/);
-      assert.match(repEnv.stdout, /\[REDACTED:keyweir:sec_b\]/);
+      assert.match(repEnv.stdout, /"aPrefix":"kw_ag_"/);
+      assert.match(repEnv.stdout, /"bPrefix":"kw_ag_"/);
+      assert.match(repEnv.stdout, /"hasProxy":true/);
 
       // Malformed --env assignments must fail closed.
       const badEnvCases: string[][] = [
-        ["run", "--env", "BAD", "--", process.execPath, "-e", "process.exit(0)"],
-        ["run", "--env", "VAR_A=", "--", process.execPath, "-e", "process.exit(0)"],
-        ["run", "--env", "1BAD=sec_a", "--", process.execPath, "-e", "process.exit(0)"],
-        ["run", "--env", "VAR_A=sec_a,", "--", process.execPath, "-e", "process.exit(0)"],
-        ["run", "--env=", "--", process.execPath, "-e", "process.exit(0)"],
+        ["run", "--grant", "unlim-ok", "--env", "BAD", "--", process.execPath, "-e", "process.exit(0)"],
+        ["run", "--grant", "unlim-ok", "--env", "VAR_A=", "--", process.execPath, "-e", "process.exit(0)"],
+        ["run", "--grant", "unlim-ok", "--env", "1BAD=sec_a", "--", process.execPath, "-e", "process.exit(0)"],
+        ["run", "--grant", "unlim-ok", "--env", "VAR_A=sec_a,", "--", process.execPath, "-e", "process.exit(0)"],
+        ["run", "--grant", "unlim-ok", "--env=", "--", process.execPath, "-e", "process.exit(0)"],
       ];
       for (const args of badEnvCases) {
         const res = runCli(args, env);

@@ -516,7 +516,14 @@ export class QuotaLedger {
     const preflightUsd = assertNonNegativeFiniteNumber(params.preflightUsd, "preflightUsd");
 
     const acquired = withFileLock<
-      | { allowed: true; id: string; reservedUsd: number; grant: AgentGrant; secret: SecretEntry | null }
+      | {
+          allowed: true;
+          id: string;
+          quotaGrantId: string;
+          reservedUsd: number;
+          grant: AgentGrant;
+          secret: SecretEntry | null;
+        }
       | { allowed: false; status: number; reason: string }
     >(this.lockPath, () => {
       // First durably reconcile any prior pending_commit leases before evaluating caps (FA-M1).
@@ -529,10 +536,15 @@ export class QuotaLedger {
       // process can ever observe (oldRequestsUsed + 0 active lease) — N-H2!
       const freshSettings = params.vault.getSettings();
       const freshGrant = params.vault.getGrant(params.grantId) ?? null;
+      const parentGrant =
+        freshGrant?.parentGrantId
+          ? (params.vault.getGrant(freshGrant.parentGrantId) ?? null)
+          : null;
       const freshSecret = params.skipSecretCheck ? undefined : params.vault.getSecret(params.secretName);
       const freshCheck = evaluateGrantPolicy({
         settings: freshSettings,
         grant: freshGrant,
+        parentGrant,
         secret: freshSecret,
         secretName: params.secretName,
         targetHost: params.targetHost,
@@ -549,16 +561,20 @@ export class QuotaLedger {
         return freshCheck;
       }
 
+      // Ephemeral child run tokens share the parent grant's RPM, total request, and budget quotas.
+      const quotaGrant = parentGrant ?? freshCheck.grant;
+      const quotaGrantId = quotaGrant.id;
+
       let activeRequests = 0;
       let activeSpend = 0;
       for (const r of live) {
-        if (r.grantId === freshCheck.grant.id) {
+        if (r.grantId === quotaGrantId) {
           activeRequests += r.requests;
           activeSpend = Number((activeSpend + r.spendUsd).toFixed(6));
         }
       }
 
-      const g = freshCheck.grant;
+      const g = quotaGrant;
       if (!g.unlimitedRequests && g.requestsUsed + activeRequests >= g.maxRequestsTotal) {
         this.saveStateUnlocked({ version: 1, reservations: live });
         return {
@@ -602,7 +618,7 @@ export class QuotaLedger {
 
       if (
         !params.rateLimiter.checkAndConsume(
-          g.id,
+          quotaGrantId,
           g.maxRequestsPerMinute,
           nowMs,
           Boolean(g.unlimitedRpm)
@@ -619,7 +635,7 @@ export class QuotaLedger {
       const id = `res_${process.pid}_${crypto.randomBytes(6).toString("hex")}`;
       live.push({
         id,
-        grantId: g.id,
+        grantId: quotaGrantId,
         requests: 1,
         spendUsd: reservedUsd,
         pid: process.pid,
@@ -631,6 +647,7 @@ export class QuotaLedger {
       return {
         allowed: true,
         id,
+        quotaGrantId,
         reservedUsd,
         grant: freshCheck.grant,
         secret: params.skipSecretCheck ? null : freshCheck.secret,
@@ -668,7 +685,7 @@ export class QuotaLedger {
             // If quotas.json cannot be written (e.g., ENOSPC), attempt direct durable
             // fallback into vault.enc.json using a non-evictable pin until quotas.json recovers.
             try {
-              params.vault.recordGrantUsage(acquired.grant.id, reqDelta, spendDelta, {
+              params.vault.recordGrantUsage(acquired.quotaGrantId, reqDelta, spendDelta, {
                 leaseId: acquired.id,
                 pinUntilCleared: true,
               });
@@ -682,7 +699,7 @@ export class QuotaLedger {
               }
               if (removed) {
                 try {
-                  params.vault.clearPinnedReservationId(acquired.grant.id, acquired.id);
+                  params.vault.clearPinnedReservationId(acquired.quotaGrantId, acquired.id);
                 } catch {
                   // Best-effort unpin.
                 }
@@ -697,14 +714,14 @@ export class QuotaLedger {
         }
         // Phase 2: idempotently commit usage to vault with non-evictable pin; ONLY delete
         // lease from quotas.json after durable vault accounting succeeds!
-        params.vault.recordGrantUsage(acquired.grant.id, reqDelta, spendDelta, {
+        params.vault.recordGrantUsage(acquired.quotaGrantId, reqDelta, spendDelta, {
           leaseId: acquired.id,
           pinUntilCleared: true,
         });
         this.removeCommittedById(acquired.id);
         settled = true;
         try {
-          params.vault.clearPinnedReservationId(acquired.grant.id, acquired.id);
+          params.vault.clearPinnedReservationId(acquired.quotaGrantId, acquired.id);
         } catch {
           // Best-effort unpin; quotas.json no longer holds the entry.
         }
@@ -728,6 +745,7 @@ export class QuotaLedger {
 export function evaluateGrantPolicy(params: {
   settings: VaultSettings;
   grant: AgentGrant | null;
+  parentGrant?: AgentGrant | null;
   secret: SecretEntry | undefined;
   secretName: string;
   targetHost: string;
@@ -771,6 +789,27 @@ export function evaluateGrantPolicy(params: {
   }
   if (grant.expiresAt && new Date(grant.expiresAt).getTime() <= nowMs) {
     return { allowed: false, status: 403, reason: `Grant "${grant.name}" has expired.` };
+  }
+  if (grant.parentGrantId) {
+    const parent = params.parentGrant ?? null;
+    if (!parent) {
+      return { allowed: false, status: 403, reason: `Parent grant for ephemeral token "${grant.name}" no longer exists.` };
+    }
+    try {
+      validateGrantRecord(parent);
+    } catch (err) {
+      return {
+        allowed: false,
+        status: 403,
+        reason: err instanceof Error ? err.message : "Corrupted parent grant record; failing closed.",
+      };
+    }
+    if (parent.revoked) {
+      return { allowed: false, status: 403, reason: `Parent grant "${parent.name}" has been revoked.` };
+    }
+    if (parent.expiresAt && new Date(parent.expiresAt).getTime() <= nowMs) {
+      return { allowed: false, status: 403, reason: `Parent grant "${parent.name}" has expired.` };
+    }
   }
 
   const secret = params.secret;

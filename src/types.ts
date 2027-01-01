@@ -61,6 +61,10 @@ export type AgentGrant = {
   spendUsd: number;
   /** Optional list of bridge tool names allowed via MCP */
   allowedBridgeTools?: string[];
+  /** Set when this grant is a short-lived child token spawned for `keyweir run` (auto-revoked on exit). */
+  ephemeral?: boolean;
+  /** Parent grant ID whose scope, revocation, expiry, and quotas govern this ephemeral token. */
+  parentGrantId?: string;
   /** Bounded ring of recently committed QuotaLedger reservation IDs for idempotency (FA-M1). */
   committedReservationIds?: string[];
   /** Non-evictable IDs pinned strictly while an unresolved reservation still exists in quotas.json (FA-M1). */

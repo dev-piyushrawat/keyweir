@@ -38,6 +38,8 @@ describe("Phase 1 Security Regressions: C-1 & C-2", () => {
         vault,
         audit,
         grantNameOrId: "limited",
+        injectRaw: true,
+        adminPassphrase: process.env.KEYWEIR_MASTER_KEY,
         command: process.execPath,
         args: [
           "-e",
@@ -62,6 +64,8 @@ describe("Phase 1 Security Regressions: C-1 & C-2", () => {
         runWithVault({
           vault,
           audit,
+          injectRaw: true,
+          adminPassphrase: process.env.KEYWEIR_MASTER_KEY,
           command: process.execPath,
           args: ["-e", "console.log(1)"],
           envBindings: { KEYWEIR_MASTER_KEY: "openai" },
