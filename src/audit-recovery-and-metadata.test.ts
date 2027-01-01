@@ -24,26 +24,31 @@ function synthSecret(tag: string): string {
 }
 
 describe("Final Release-Readiness Remediation: FR-M1, FR-M2, FR-M3, FR-M4 & FR-L1", () => {
-  it("FR-M1: v0.1.1 metadata and README accurately reflect published keyweir@0.1.1", () => {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version?: string };
+  it("FR-M1: v0.2.0 metadata and README accurately reflect published keyweir@0.1.1 and unreleased 0.2.0 breaking changes", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version?: string; files?: string[] };
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
 
-    assert.equal(pkg.version, "0.1.1");
+    assert.equal(pkg.version, "0.2.0");
     assert.equal(KEYWEIR_VERSION, pkg.version);
+    assert.ok(pkg.files?.includes("docs"), "Expected docs/ to be packaged in npm files");
+    assert.match(changelog, /^## 0\.2\.0 — Breaking Security Hardening \(Unreleased\)/m);
     assert.match(changelog, /^## 0\.1\.1 — Security Hardening \(2026-12-26\)/m);
-    assert.equal(/## 0\.1\.1.*\(Unreleased\)/i.test(changelog), false);
+    assert.match(changelog, /Breaking Changes/i);
+    assert.match(changelog, /--grant/);
+    assert.match(changelog, /--inject-raw/);
 
     assert.equal(/not yet published on npm/i.test(readme), false);
     assert.equal(/not currently published/i.test(readme), false);
-    assert.equal(/pending.*verification and.*publication/i.test(readme), false);
     assert.match(readme, /`keyweir@0\.1\.1` is published on npm/);
+    assert.match(readme, /Breaking changes in `0\.2\.0`/);
     assert.match(readme, /img\.shields\.io\/npm\/v\/keyweir/);
     assert.match(readme, /npx keyweir/);
     assert.match(readme, /npm install -g keyweir/);
     assert.match(readme, /## Local Development/);
     assert.match(readme, /Phases 2–5 and final audit/);
     assert.match(readme, /\[--grant g\] \[--bridge file\]/);
+    assert.match(readme, /docs\/isolation\.md/);
     assert.match(readme, /CHANGELOG\.md/);
     assert.match(readme, /upgrade to `0\.1\.1`/i);
   });

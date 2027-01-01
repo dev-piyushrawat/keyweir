@@ -15,6 +15,7 @@ We aim to acknowledge reports within 72 hours and ship fixes promptly.
 
 | Version | Supported | Notes |
 |---|---|---|
+| `0.2.0` | Unreleased | Prepared on branch `hardening/v0.2.0` (not yet published) |
 | `0.1.1` | Yes | Current published release on npm and GitHub |
 | `0.1.0` | No | Missing later security hardening — upgrade |
 | `< 0.1.0` | No | Pre-release / staging builds |

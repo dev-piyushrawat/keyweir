@@ -195,16 +195,21 @@ When running `keyweir mcp`, agents receive:
 | `keyweir scan [dir] [--ai-configs] [--all] [--json] [--fail-on-leak] [--migrate]` | Detect exposed keys in repos and editor configs |
 | `keyweir grant create <name> --secrets a,b [--hosts h1,h2] [--rpm N] [--max-requests N] [--budget USD] [--ttl 24h]` | Mint a SHA-256-hashed scoped agent token |
 | `keyweir grant list [--json]` / `revoke <id-or-name>` | Inspect or instantaneously revoke grants |
-| `keyweir run [--grant g] [--env VAR=handle] -- <cmd> [args...]` | Inject secrets in RAM & scrub stdout/stderr |
+| `keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]` | Run tool with revocable ephemeral proxy token (raw keys only with `--inject-raw` + typed passphrase) |
 | `keyweir proxy [--port 4747]` | Start loopback scoped HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
-| `keyweir mcp [--grant g] [--unscoped] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
+| `keyweir mcp [--grant g] [--unscoped] [--bridge file] [--allowed-executables a,b]` | Start stdio JSON-RPC 2.0 MCP server (requires approved bridge manifest) |
 | `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |
 | `keyweir bridge init --template <name> [--out file] [--force]` | Scaffold a starter bridge manifest |
 | `keyweir bridge from-openapi <spec.json> --secret <handle> [--base-url <url>] [--out file] [--force]` | Convert OpenAPI 3.x specs into an MCP bridge |
-| `keyweir bridge validate [file]` | Validate a bridge manifest |
-| `keyweir halt [--reason text]` / `resume` | Global emergency kill switch |
+| `keyweir bridge validate [file]` | Validate a bridge manifest schema |
+| `keyweir bridge approve <path> [--kind manifest\|script]` | Pin a bridge manifest or Blender script by SHA-256 (requires passphrase) |
+| `keyweir bridge approvals [--json]` / `revoke-approval <path>` | List or revoke SHA-256 approvals |
+| `keyweir halt [--reason text]` / `resume` | Global emergency kill switch (`resume` requires typed passphrase) |
 | `keyweir audit [verify]` | Inspect logs or verify HMAC integrity chain |
+| `keyweir doctor [--json]` | Warn on `KEYWEIR_MASTER_KEY`, `--trust-device`, plaintext device keys, loose permissions, and stuck quotas |
+
+> **Breaking changes in `0.2.0` (unreleased):** `keyweir run` now requires `--grant <name>` and uses revocable ephemeral proxy tokens by default instead of injecting real API keys. Raw key injection (`--inject-raw`), widening vault mutations (`set`, `rm`, `grant create`, `resume`, `scan --migrate`, `sync --migrate`), and bridge approvals require typing the vault passphrase in an interactive terminal (`KEYWEIR_MASTER_KEY` and `--trust-device` are ignored). Bridge manifests and Blender `--python` scripts require SHA-256 approval via `keyweir bridge approve`. See [CHANGELOG.md](CHANGELOG.md) and [docs/isolation.md](docs/isolation.md).
 
 ---
 
