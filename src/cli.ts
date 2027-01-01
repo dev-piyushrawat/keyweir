@@ -27,6 +27,7 @@ import { BridgeRunner, loadBridgeManifest } from "./bridge/runner.js";
 import { detectClients, resolveUniqueHandle, syncClientConfig } from "./sync/clients.js";
 import { atomicWriteFile } from "./vault/crypto.js";
 import { matchesKnownSecretPattern, scrubErrorText } from "./security/scrub.js";
+import { runDoctor } from "./cli/doctor.js";
 import type { SecretEntry } from "./types.js";
 
 let activeSecretsProvider: (() => SecretEntry[]) | undefined;
@@ -91,6 +92,7 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   resume: { booleanFlags: ["help"] },
   audit: { booleanFlags: ["help"] },
   "audit verify": { booleanFlags: ["help"] },
+  doctor: { booleanFlags: ["json", "help"] },
 };
 
 function parseFlagsForSpec(
@@ -301,6 +303,7 @@ USAGE
   keyweir halt [--reason <text>]                   Emergency global kill switch ON
   keyweir resume                                   Emergency global kill switch OFF
   keyweir audit verify                             Verify HMAC-chained audit log integrity
+  keyweir doctor [--json]                          Check env vars, device key, permissions & ledger health
 `);
 }
 
@@ -909,6 +912,25 @@ async function main(): Promise<void> {
         return;
       }
       throw new Error("Usage: keyweir bridge <init|from-openapi|validate>");
+    }
+
+    case "doctor": {
+      const report = runDoctor(home);
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(`Keyweir doctor (${report.platform}) — home: ${report.home}`);
+        for (const c of report.checks) {
+          const tag = c.status.toUpperCase().padEnd(4);
+          console.log(`[${tag}] ${c.id}: ${c.message}`);
+          if (c.remediation) console.log(`       Fix: ${c.remediation}`);
+        }
+        console.log(`Overall: ${report.overall.toUpperCase()}`);
+      }
+      if (report.overall === "fail") {
+        process.exitCode = 1;
+      }
+      return;
     }
 
     case "halt": {
