@@ -280,7 +280,7 @@ function printHelp(): void {
   ██╔═██╗ ██╔══╝    ╚██╔╝  ██║███╗██║██╔══╝  ██║██╔══██╗
   ██║  ██╗███████╗   ██║   ╚███╔███╔╝███████╗██║██║  ██║
   ╚═╝  ╚═╝╚══════╝   ╚═╝    ╚══╝╚══╝ ╚══════╝╚═╝╚═╝  ╚═╝
-  Zero-trust local API key vault, scoped proxy, MCP sync & plugin bridge  (v${KEYWEIR_VERSION})
+  Local API key vault, scoped proxy, MCP sync & plugin bridge  (v${KEYWEIR_VERSION})
 
 USAGE
   keyweir init [--trust-device] [--force]         Initialize encrypted AES-256-GCM vault
@@ -297,7 +297,7 @@ USAGE
 
   keyweir run --grant <name> [--env VAR=handle] [--inject-raw] -- <cmd> [args...]
                                                    Run tool with ephemeral proxy token (no raw keys by default)
-  keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start zero-leak loopback HTTP proxy
+  keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start loopback scoped HTTP proxy
   keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
   keyweir mcp --grant <name> [--bridge file] [--allowed-executables a,b]
                                                    Start scoped stdio MCP server (--unscoped to opt out)
@@ -763,7 +763,7 @@ async function main(): Promise<void> {
       audit.setSecretProvider(() => vault.getAllSecretsInternal());
       const proxy = new KeyweirProxyServer({ vault, audit, port });
       const info = await proxy.start();
-      console.log(`Keyweir zero-leak proxy listening on ${info.url}`);
+      console.log(`Keyweir scoped proxy listening on ${info.url}`);
       console.log(`Drop-in example: OPENAI_BASE_URL=${info.url}/v1/proxy/openai/v1`);
       console.log("Press Ctrl+C to stop.");
       await new Promise(() => {});

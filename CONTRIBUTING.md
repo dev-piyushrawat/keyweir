@@ -1,6 +1,6 @@
 # Contributing to Keyweir
 
-Thank you for helping build zero-trust tooling for AI agents!
+Thank you for helping build practical local credential tooling for AI agents!
 
 ## Philosophy
 

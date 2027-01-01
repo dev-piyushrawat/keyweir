@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Keyweir — Zero-Trust Local AI Key Vault, Proxy, MCP Sync & Plugin Bridge" width="100%" />
+  <img src="assets/banner.svg" alt="Keyweir — Local AI Key Vault, Scoped Proxy, MCP Sync & Plugin Bridge" width="100%" />
 </p>
 
 <p align="center">
-  <strong>Zero-trust local API key vault, scoped HTTP proxy, MCP config sync, and plugin bridge for AI agents.</strong><br/>
+  <strong>Local API key vault, scoped HTTP proxy, MCP config sync, and approval-pinned plugin bridge for AI agents.</strong><br/>
   Zero Docker. Zero cloud. <strong>Zero runtime dependencies.</strong>
 </p>
 
@@ -34,7 +34,7 @@ Every AI developer now juggles **Claude Code, Cursor, Gemini CLI, Codex, Windsur
 - Copying MCP configs and keys across 5 editors is tedious and error-prone.
 - Most "AI gateways" expect Docker, Postgres, Redis, and a Kubernetes cluster.
 
-**Keyweir** is a single, local-first TypeScript/Node package with **zero runtime dependencies** that locks down your keys behind an engineered gate (*a weir*): agents get scoped handles (`kwref://openai`) and ephemeral tokens (`kw_ag_...`), while your real keys stay encrypted at rest and never enter an LLM's context window.
+**Keyweir** is a single, local-first TypeScript/Node package with **zero runtime dependencies** that puts a controlled local gate (*a weir*) in front of your API keys: agents get scoped handles (`kwref://openai`) and short-lived tokens (`kw_ag_...`), while real keys stay encrypted at rest and out of prompts and editor configs. Output scrubbing catches accidental leaks, **not** deliberate exfiltration. For real isolation from a prompt-injected agent, run the vault and proxy under a separate OS user (see [docs/isolation.md](docs/isolation.md)).
 
 ---
 
@@ -49,7 +49,7 @@ flowchart TD
   Upstream --> Scrub["Streaming secret scrubber<br/>Raw · URL · Base64 · SSE"]
   Scrub -->|"Redacted response"| Agent
   Gate --> Audit[("HMAC-chained audit log")]
-  Gate --> Bridge["Sandboxed MCP bridge<br/>Blender · Godot · REST · scripts"]
+  Gate --> Bridge["Approval-pinned MCP bridge<br/>Blender · Godot · REST · scripts<br/>(trusted code, not sandboxed)"]
 ```
 
 ---
@@ -196,7 +196,7 @@ When running `keyweir mcp`, agents receive:
 | `keyweir grant create <name> --secrets a,b [--hosts h1,h2] [--rpm N] [--max-requests N] [--budget USD] [--ttl 24h]` | Mint a SHA-256-hashed scoped agent token |
 | `keyweir grant list [--json]` / `revoke <id-or-name>` | Inspect or instantaneously revoke grants |
 | `keyweir run [--grant g] [--env VAR=handle] -- <cmd> [args...]` | Inject secrets in RAM & scrub stdout/stderr |
-| `keyweir proxy [--port 4747]` | Start loopback zero-leak HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
+| `keyweir proxy [--port 4747]` | Start loopback scoped HTTP proxy (`/v1/proxy/<handle>/*` & `/v1/relay`) |
 | `keyweir ui [--port 4748] [--proxy-port 4747]` | Start proxy + hardened local web dashboard |
 | `keyweir mcp [--grant g] [--unscoped] [--bridge file]` | Start stdio JSON-RPC 2.0 MCP server |
 | `keyweir sync [--client id] [--grant g] [--bridge file] [--migrate] [--dry-run]` | Sync Keyweir into AI editors & migrate plaintext MCP keys |

@@ -13,7 +13,7 @@ export function renderDashboardHtml(nonce = ""): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Keyweir — Zero-Trust Local AI Key Vault &amp; Proxy</title>
+<title>Keyweir — Local AI Key Vault &amp; Scoped Proxy</title>
 <style${nonceAttr}>
   :root {
     --bg: #080b0f;
@@ -203,7 +203,7 @@ export function renderDashboardHtml(nonce = ""): string {
       </svg>
       <div>
         <div class="brand-title">Keyweir</div>
-        <div class="brand-sub" id="proxyBadge">zero-trust local key vault &amp; proxy</div>
+        <div class="brand-sub" id="proxyBadge">local key vault &amp; scoped proxy</div>
       </div>
     </div>
     <div class="top-actions">
@@ -232,8 +232,8 @@ export function renderDashboardHtml(nonce = ""): string {
     </div>
     <div class="grid-2">
       <div class="card">
-        <div class="section-head"><h2>Drop-In Zero-Leak Proxy</h2><span class="pill info" id="proxyUrlPill">loopback</span></div>
-        <p class="muted mt-0">Point any AI SDK or agent at Keyweir using a scoped grant token (<code>kw_ag_...</code>). Real API keys stay encrypted in RAM and never enter agent context.</p>
+        <div class="section-head"><h2>Drop-In Scoped Proxy</h2><span class="pill info" id="proxyUrlPill">loopback</span></div>
+        <p class="muted mt-0">Point any AI SDK or agent at Keyweir using a scoped grant token (<code>kw_ag_...</code>). Real API keys are injected by the proxy and responses are scrubbed for accidental leaks (not deliberate exfiltration).</p>
         <div class="code-box" id="proxySnippet">OPENAI_BASE_URL=http://127.0.0.1:4747/v1/proxy/openai/v1
 OPENAI_API_KEY=kw_ag_YOUR_SCOPED_GRANT</div>
         <div class="mt-12 flex-wrap">
@@ -329,7 +329,7 @@ OPENAI_API_KEY=kw_ag_YOUR_SCOPED_GRANT</div>
   <!-- LEAK SCANNER -->
   <section id="tab-scanner" class="panel">
     <div class="card mb-16">
-      <div class="section-head"><h2>Zero-Leak Secret Scanner</h2></div>
+      <div class="section-head"><h2>Secret Leak Scanner</h2></div>
       <div class="form-grid">
         <label>Workspace Path <input id="scanPath" value="." placeholder="Folder path to scan" /></label>
         <label class="check-align">

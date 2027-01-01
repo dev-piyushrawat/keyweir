@@ -13,7 +13,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-describe("Stage 2: Zero-Leak HTTP Proxy & Subprocess Runner", () => {
+describe("Stage 2: Scoped HTTP Proxy & Subprocess Runner", () => {
   it("injects real key upstream, scrubs echoed secrets, tracks token spend, and enforces budget/allowlist/kill-switch", async () => {
     const dir = makeTempDir("keyweir-proxy-");
     const realSecret = ["sk", "proj", "REAL_UPSTREAM_KEY_7890_ZyXwVuTsRqPoNm"].join("-");

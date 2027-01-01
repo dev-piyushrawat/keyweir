@@ -95,7 +95,7 @@ const CORE_TOOLS = [
   {
     name: "keyweir_http_request",
     description:
-      "Performs a zero-leak HTTP request using a Keyweir vault handle (`secret`). Real credentials are injected strictly in memory and scrubbed from all responses.",
+      "Performs a scoped HTTP request using a Keyweir vault handle (`secret`). Credentials are injected on the request path and responses are scrubbed to catch accidental leaks (not deliberate exfiltration).",
     inputSchema: {
       type: "object",
       required: ["secret", "url"],

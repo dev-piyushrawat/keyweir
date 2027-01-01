@@ -1449,7 +1449,7 @@ function extractAndValidatePathPlaceholders(routePath: string): string[] {
 
 /**
  * Converts an OpenAPI 3.x JSON specification into a Keyweir Bridge manifest
- * wired to a single vault secret handle so agents never see the API key.
+ * wired to a single vault secret handle so the proxy injects the credential instead of placing it in the manifest.
  */
 export function bridgeFromOpenApi(
   spec: Record<string, unknown>,
