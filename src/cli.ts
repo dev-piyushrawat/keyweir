@@ -73,7 +73,7 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   proxy: { valueFlags: ["port"], booleanFlags: ["help"] },
   ui: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
   serve: { valueFlags: ["port", "proxy-port"], booleanFlags: ["help"] },
-  mcp: { valueFlags: ["grant", "bridge"], booleanFlags: ["unscoped", "help"] },
+  mcp: { valueFlags: ["grant", "bridge", "allowed-executables"], booleanFlags: ["unscoped", "help"] },
   sync: { valueFlags: ["client", "grant", "bridge"], booleanFlags: ["migrate", "dry-run", "help"] },
   bridge: { booleanFlags: ["help"] },
   "bridge init": { valueFlags: ["template", "out"], booleanFlags: ["force", "help"] },
@@ -261,7 +261,8 @@ USAGE
                                                    Run any tool with scrubbed in-memory keys
   keyweir proxy [--port ${DEFAULT_PROXY_PORT}]                      Start zero-leak loopback HTTP proxy
   keyweir ui [--port ${DEFAULT_UI_PORT}] [--proxy-port ${DEFAULT_PROXY_PORT}]        Launch local web dashboard + proxy
-  keyweir mcp --grant <name> [--bridge file]      Start scoped stdio MCP server (--unscoped to opt out)
+  keyweir mcp --grant <name> [--bridge file] [--allowed-executables a,b]
+                                                   Start scoped stdio MCP server (--unscoped to opt out)
 
   keyweir sync [--client <id>] [--migrate] [--dry-run]
                                                    Wire Keyweir into Claude/Cursor/Gemini/VS Code
@@ -716,9 +717,19 @@ async function main(): Promise<void> {
         );
       }
       const bridges: BridgeRunner[] = [];
+      const allowedExecutables = parseCommaListFlag(
+        flags["allowed-executables"],
+        "allowed-executables"
+      );
       if (typeof flags.bridge === "string") {
         const { manifest, manifestDir } = loadBridgeManifest(flags.bridge);
-        bridges.push(new BridgeRunner(manifest, manifestDir));
+        bridges.push(
+          new BridgeRunner(
+            manifest,
+            manifestDir,
+            allowedExecutables ? { allowedExecutables } : undefined
+          )
+        );
       }
       const mcp = new KeyweirMcpServer({
         vault,

@@ -508,9 +508,9 @@ export class BridgeRunner {
           }
           resolvedArgs[0] = resolveContainedPath(scriptArg, workspaceRoot);
         }
-        if (this.allowedExecutables && this.allowedExecutables.length > 0) {
-          const exeHasSep = executableToRun.includes("/") || executableToRun.includes("\\");
-          if (exeHasSep) {
+        const exeHasSep = executableToRun.includes("/") || executableToRun.includes("\\");
+        if (exeHasSep) {
+          if (this.allowedExecutables && this.allowedExecutables.length > 0) {
             const realExe = fs.realpathSync(path.resolve(executableToRun));
             const normRealExe = process.platform === "win32" ? realExe.toLowerCase() : realExe;
             let matched = false;
@@ -533,16 +533,18 @@ export class BridgeRunner {
                 `Executable "${tool.action.executable}" failed canonical allowedExecutables verification.`
               );
             }
-          } else {
-            // Defeat Windows cwd binary hijacking: resolve bare allowed names strictly from non-cwd PATH.
-            const resolvedFromPath = resolveBareExecutableFromPath(executableToRun, cwd);
-            if (!resolvedFromPath) {
-              throw new Error(
-                `Bare allowed executable "${executableToRun}" could not be safely resolved from non-cwd PATH.`
-              );
-            }
-            executableToRun = resolvedFromPath;
           }
+        } else {
+          // ALWAYS resolve bare executables strictly from non-cwd, absolute PATH entries —
+          // even when allowedExecutables is unset (e.g. CLI `mcp --bridge`) — to defeat
+          // Windows CreateProcessW cwd binary hijacking (FA-H2, EXT-6).
+          const resolvedFromPath = resolveBareExecutableFromPath(executableToRun, cwd);
+          if (!resolvedFromPath) {
+            throw new Error(
+              `Bare executable "${executableToRun}" could not be safely resolved from non-cwd PATH.`
+            );
+          }
+          executableToRun = resolvedFromPath;
         }
       } catch (err) {
         return {
