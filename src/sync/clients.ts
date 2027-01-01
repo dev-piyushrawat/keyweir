@@ -110,20 +110,17 @@ export function detectClients(options?: DetectClientsOptions): DetectedClient[] 
       let plaintextKeyCount = 0;
       if (exists) {
         try {
-          const stat = fs.statSync(c.configPath);
-          if (stat.size <= MAX_CLIENT_CONFIG_BYTES) {
-            const raw = fs.readFileSync(c.configPath, "utf8");
-            plaintextKeyCount = scanText(raw, c.configPath, "ai-config").length;
-            const parsed = JSON.parse(raw) as Record<string, unknown>;
-            const servers = Object.hasOwn(parsed, c.serverKey) ? parsed[c.serverKey] : undefined;
-            if (
-              servers &&
-              typeof servers === "object" &&
-              !Array.isArray(servers) &&
-              Object.hasOwn(servers, "keyweir")
-            ) {
-              hasKeyweir = true;
-            }
+          const raw = readFileBounded(c.configPath, MAX_CLIENT_CONFIG_BYTES, "Client config").toString("utf8");
+          plaintextKeyCount = scanText(raw, c.configPath, "ai-config").length;
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          const servers = Object.hasOwn(parsed, c.serverKey) ? parsed[c.serverKey] : undefined;
+          if (
+            servers &&
+            typeof servers === "object" &&
+            !Array.isArray(servers) &&
+            Object.hasOwn(servers, "keyweir")
+          ) {
+            hasKeyweir = true;
           }
         } catch {
           // leave defaults
@@ -216,6 +213,22 @@ export function resolveUniqueHandle(
   throw new Error(`Could not allocate a unique handle for "${baseHandle}" after 10000 collisions.`);
 }
 
+function isKeyweirRunInvocation(command: string, args: unknown): boolean {
+  const base = path.basename(command).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  const argList = Array.isArray(args) ? args.map(String) : [];
+  if (base === "keyweir") return argList[0] === "run";
+  if ((base === "node" || base === "npx") && argList.length >= 2) {
+    const first = argList[0]!.toLowerCase();
+    if (
+      (first.endsWith("cli.js") && first.includes("keyweir")) ||
+      (first === "-y" && argList[1]?.toLowerCase().startsWith("keyweir"))
+    ) {
+      return argList.includes("run");
+    }
+  }
+  return false;
+}
+
 /**
  * Registers the Keyweir MCP server into an AI client config file and optionally migrates
  * plaintext secrets in sibling MCP server `env` blocks into the encrypted Keyweir vault.
@@ -245,6 +258,10 @@ export function syncClientConfig(options: {
   let config: Record<string, unknown> = {};
   const exists = fs.existsSync(options.configPath);
   if (exists) {
+    const lst = fs.lstatSync(options.configPath);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing to modify symlinked client config "${options.configPath}".`);
+    }
     // Enforce MAX_CLIENT_CONFIG_BYTES before parsing and keep exact bytes for atomic backup (B-M3).
     rawOrig = readFileBounded(options.configPath, MAX_CLIENT_CONFIG_BYTES, "Client config");
     let parsed: unknown;
@@ -357,7 +374,7 @@ export function syncClientConfig(options: {
         serverModified = true;
       }
 
-      if (serverModified && typeof entry.command === "string" && entry.command !== "keyweir") {
+      if (serverModified && typeof entry.command === "string" && !isKeyweirRunInvocation(entry.command, entry.args)) {
         const origCmd = entry.command;
         const origArgs = Array.isArray(entry.args) ? entry.args.map(String) : [];
         const inv = options.commandOverride ?? resolveKeyweirCommand();
@@ -435,12 +452,22 @@ export function syncClientConfig(options: {
     }
 
     // Persist staged secrets only AFTER backup creation succeeds and BEFORE rewriting configPath (B-M3).
+    // Roll back any newly written handles on mid-loop failure so the vault is not left partially mutated (R-3).
     if (options.vault && pendingVaultWrites.length > 0) {
+      const writtenHandles: string[] = [];
       try {
         for (const item of pendingVaultWrites) {
           options.vault.setSecret(item, options.adminPassphrase!);
+          writtenHandles.push(item.name);
         }
       } catch (err) {
+        for (let i = writtenHandles.length - 1; i >= 0; i--) {
+          try {
+            options.vault.deleteSecret(writtenHandles[i]!, options.adminPassphrase!);
+          } catch {
+            // Best-effort rollback; preserve original error below.
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Migration failed while writing secrets to vault (${msg}). Client config "${options.configPath}" was left untouched${result.backupPath ? ` (encrypted backup saved at "${result.backupPath}")` : ""}.`
