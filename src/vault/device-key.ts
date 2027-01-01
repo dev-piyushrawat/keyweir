@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { getDeviceKeyPath, getKeyweirHome } from "../paths.js";
 import { atomicWriteFile, sha256Hex, tightenPermissions } from "./crypto.js";
 
@@ -51,15 +51,41 @@ function keychainServiceName(home: string): string {
   return `keyweir-vault-${sha256Hex(path.resolve(home)).slice(0, 12)}`;
 }
 
+const KEYCHAIN_SERVICE_RE = /^[a-zA-Z0-9._-]+$/;
+// Apple's `security -i` reads interactive commands into a fixed line buffer (~4 KB).
+const MAX_MACOS_SECURITY_HEX_LEN = 3800;
+
+/**
+ * Builds a single `security -i` command line for macOS Keychain storage using
+ * hex encoding (`-X`) so passphrases with quotes, spaces, backslashes, or shell
+ * metacharacters are passed safely via stdin without CLI argument exposure.
+ */
+export function buildMacOsSecurityAddCommand(service: string, passphrase: string): string {
+  if (!KEYCHAIN_SERVICE_RE.test(service)) {
+    throw new Error("Invalid macOS Keychain service name.");
+  }
+  const hex = Buffer.from(passphrase, "utf8").toString("hex");
+  if (hex.length > MAX_MACOS_SECURITY_HEX_LEN) {
+    throw new Error(
+      `Passphrase exceeds macOS Keychain stdin limit (max ${MAX_MACOS_SECURITY_HEX_LEN / 2} UTF-8 bytes).`
+    );
+  }
+  if (hex.length === 0) {
+    return `add-generic-password -U -s ${service} -a master -w ""\n`;
+  }
+  return `add-generic-password -U -s ${service} -a master -X ${hex}\n`;
+}
+
 /**
  * Stores the `--trust-device` unlock secret using OS-backed protection (H-9):
  * - Windows: DPAPI (`ProtectedData::Protect`, `CurrentUser`) via stdin (never CLI args).
- * - macOS: Keychain (`security add-generic-password`).
+ * - macOS: Keychain (`security -i` with hex-encoded `-X` via stdin, never CLI args).
  * - Linux: `secret-tool store` when available.
  * If no OS keyring is available, fails closed unless `KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY=1`.
  */
 export function saveDeviceKey(passphrase: string, home = getKeyweirHome()): string {
   const deviceKeyPath = getDeviceKeyPath(home);
+  let keyringError: string | null = null;
 
   if (process.platform === "win32") {
     const protectedB64 = dpapiProtect(passphrase);
@@ -70,17 +96,26 @@ export function saveDeviceKey(passphrase: string, home = getKeyweirHome()): stri
 
   if (process.platform === "darwin") {
     const service = keychainServiceName(home);
+    // Validate service and passphrase length before attempting Keychain storage
+    // so oversized inputs fail closed rather than downgrading to plaintext.
+    const command = buildMacOsSecurityAddCommand(service, passphrase);
     try {
-      execFileSync(
-        "/usr/bin/security",
-        ["add-generic-password", "-U", "-s", service, "-a", "master", "-w", passphrase],
-        { stdio: "ignore", timeout: 5000 }
-      );
-      atomicWriteFile(deviceKeyPath, `${KEYCHAIN_PREFIX}${service}`);
-      tightenPermissions(deviceKeyPath, false);
-      return deviceKeyPath;
-    } catch {
-      // fall through to explicit policy gate below
+      const res = spawnSync("/usr/bin/security", ["-i"], {
+        input: command,
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 5000,
+      });
+      if (res.error || res.status !== 0 || (res.stderr && res.stderr.trim().length > 0)) {
+        keyringError =
+          res.error?.message || res.stderr?.trim() || `security -i exited with code ${String(res.status)}`;
+      } else {
+        atomicWriteFile(deviceKeyPath, `${KEYCHAIN_PREFIX}${service}`);
+        tightenPermissions(deviceKeyPath, false);
+        return deviceKeyPath;
+      }
+    } catch (err) {
+      keyringError = err instanceof Error ? err.message : String(err);
     }
   } else if (process.platform === "linux") {
     const service = keychainServiceName(home);
@@ -104,8 +139,9 @@ export function saveDeviceKey(passphrase: string, home = getKeyweirHome()): stri
     return deviceKeyPath;
   }
 
+  const detail = keyringError ? ` (${keyringError})` : "";
   throw new Error(
-    "No OS keyring (DPAPI / macOS Keychain / Linux secret-tool) available for --trust-device. Omit --trust-device (use passphrase/KEYWEIR_MASTER_KEY) or set KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY=1 to explicitly accept a plaintext device key."
+    `No OS keyring (DPAPI / macOS Keychain / Linux secret-tool) available for --trust-device${detail}. Omit --trust-device (use passphrase/KEYWEIR_MASTER_KEY) or set KEYWEIR_ALLOW_PLAINTEXT_DEVICE_KEY=1 to explicitly accept a plaintext device key.`
   );
 }
 
@@ -137,7 +173,7 @@ export function readDeviceKey(home = getKeyweirHome()): string | null {
         "/usr/bin/security",
         ["find-generic-password", "-s", service, "-a", "master", "-w"],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }
-      ).trim();
+      ).replace(/\r?\n$/, "");
     }
     if (process.platform === "linux") {
       return execFileSync("secret-tool", ["lookup", "service", service, "account", "master"], {
